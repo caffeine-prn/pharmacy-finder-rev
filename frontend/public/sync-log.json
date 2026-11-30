@@ -1,46 +1,85 @@
 {
   "version": 1,
-  "updated_at": "2026-11-29T12:10:22.143108+00:00",
+  "updated_at": "2026-11-30T12:57:07.023753+00:00",
   "latest": {
-    "id": "46255726689",
-    "status": "failed",
-    "started_at": "2026-11-29 11:08:25",
-    "finished_at": "2026-11-29T12:10:22.143108+00:00",
-    "github_run_id": "46255726689",
-    "github_run_number": "211",
-    "github_sha": "fedcd70e06ef28b00aee38043ed2d6cd6f9b87b5",
+    "id": "46419326400",
+    "status": "success",
+    "started_at": "2026-11-30 12:30:49",
+    "finished_at": "2026-11-30T12:57:07.023753+00:00",
+    "github_run_id": "46419326400",
+    "github_run_number": "212",
+    "github_sha": "75284de5a991c89eda60c0c9be9cb056d688b309",
     "github_ref": "main",
     "github_actor": "caffeine-prn",
-    "github_run_url": "https://github.com/caffeine-prn/pharmacy-finder-rev/actions/runs/46255726689",
-    "exit_code": 1,
-    "markers_generated_at": "2026-11-29T12:10:21.886120+00:00",
+    "github_run_url": "https://github.com/caffeine-prn/pharmacy-finder-rev/actions/runs/46419326400",
+    "exit_code": 0,
+    "markers_generated_at": "2026-11-30T12:57:06.736535+00:00",
     "marker_count": 25930,
     "source_counts": {
       "localdata_pharmacies": 25941,
       "localdata_animal_pharmacies": 13806,
-      "hira_pharmacies": 25868,
+      "hira_pharmacies": 25865,
       "hira_opclo_events": 102,
       "hira_opclo_opened": 100,
       "hira_opclo_closed": 0,
       "hira_opclo_suspended": 2,
-      "hira_staff_lookup_candidates": 877,
-      "hira_staff_lookup_pharmacies": null,
-      "hira_staff_lookup_rows": null,
-      "hira_staff_lookup_errors": null,
-      "nmc_pharmacies": 25434,
+      "hira_staff_lookup_candidates": 129,
+      "hira_staff_lookup_pharmacies": 129,
+      "hira_staff_lookup_rows": 129,
+      "hira_staff_lookup_errors": 0,
+      "nmc_pharmacies": 25433,
       "matched_hira": 25881,
       "unmatched_hira": 60,
       "matched_animal": 10679,
       "unmatched_animal": 2642,
-      "new_pharmacies": 18,
-      "closed_pharmacies": 13,
-      "changed_pharmacies": 1611
+      "new_pharmacies": 1,
+      "closed_pharmacies": 0,
+      "changed_pharmacies": 2542
     },
     "errors": [
-      "2026-11-29 11:19:43 [WARNING]   Active pharmacies without HIRA ykiho: 60; samples=[{'id': 'PHMD119733020033084000002', 'name': '김상돈약국', 'sido': '서울', 'sigungu': '용산구', 'open_date': '1973-05-03', 'road_address': '서울특별시 용산구 한남1동 263-15'}, {'id': 'PHMD119954970018084000001', 'name': '명신약국', 'sido': '전남광주통합특별시', 'sigungu': '영광군', 'open_date': '1995-07-06', 'road_address': '전남광주통합특별시 영광군 영광읍 중앙로 165'}, {'id': 'PHMD119974040023084000001', 'name': '순리원약국', 'sido': '경기', 'sigungu': '하남시', 'open_date': '1997-01-15', 'road_address': '경기도 하남시 신장1로 24 (신장동)'}, {'id': 'PHMD120014810029084000008', 'name': '공한약국', 'sido': '전남광주통합특별시', 'sigungu': '여수시', 'open_date': '2001-06-14', 'road_address': '전남광주통합특별시 여수시 충무5길 14 (충무동)'}, {'id': 'PHMD120013860050084000005', 'name': '동이약국', 'sido': '경기', 'sigungu': '부천소사구', 'open_date': '2001-08-01', 'road_address': '경기도 부천시 소사구 경인로29번길 13 (송내동, 동신아파트)'}]"
+      "2026-11-30 12:42:48 [WARNING]   Active pharmacies without HIRA ykiho: 60; samples=[{'id': 'PHMD119733020033084000002', 'name': '김상돈약국', 'sido': '서울', 'sigungu': '용산구', 'open_date': '1973-05-03', 'road_address': '서울특별시 용산구 한남1동 263-15'}, {'id': 'PHMD119954970018084000001', 'name': '명신약국', 'sido': '전남광주통합특별시', 'sigungu': '영광군', 'open_date': '1995-07-06', 'road_address': '전남광주통합특별시 영광군 영광읍 중앙로 165'}, {'id': 'PHMD119974040023084000001', 'name': '순리원약국', 'sido': '경기', 'sigungu': '하남시', 'open_date': '1997-01-15', 'road_address': '경기도 하남시 신장1로 24 (신장동)'}, {'id': 'PHMD120014810029084000008', 'name': '공한약국', 'sido': '전남광주통합특별시', 'sigungu': '여수시', 'open_date': '2001-06-14', 'road_address': '전남광주통합특별시 여수시 충무5길 14 (충무동)'}, {'id': 'PHMD120013860050084000005', 'name': '동이약국', 'sido': '경기', 'sigungu': '부천소사구', 'open_date': '2001-08-01', 'road_address': '경기도 부천시 소사구 경인로29번길 13 (송내동, 동신아파트)'}]"
     ]
   },
   "events": [
+    {
+      "id": "46419326400",
+      "status": "success",
+      "started_at": "2026-11-30 12:30:49",
+      "finished_at": "2026-11-30T12:57:07.023753+00:00",
+      "github_run_id": "46419326400",
+      "github_run_number": "212",
+      "github_sha": "75284de5a991c89eda60c0c9be9cb056d688b309",
+      "github_ref": "main",
+      "github_actor": "caffeine-prn",
+      "github_run_url": "https://github.com/caffeine-prn/pharmacy-finder-rev/actions/runs/46419326400",
+      "exit_code": 0,
+      "markers_generated_at": "2026-11-30T12:57:06.736535+00:00",
+      "marker_count": 25930,
+      "source_counts": {
+        "localdata_pharmacies": 25941,
+        "localdata_animal_pharmacies": 13806,
+        "hira_pharmacies": 25865,
+        "hira_opclo_events": 102,
+        "hira_opclo_opened": 100,
+        "hira_opclo_closed": 0,
+        "hira_opclo_suspended": 2,
+        "hira_staff_lookup_candidates": 129,
+        "hira_staff_lookup_pharmacies": 129,
+        "hira_staff_lookup_rows": 129,
+        "hira_staff_lookup_errors": 0,
+        "nmc_pharmacies": 25433,
+        "matched_hira": 25881,
+        "unmatched_hira": 60,
+        "matched_animal": 10679,
+        "unmatched_animal": 2642,
+        "new_pharmacies": 1,
+        "closed_pharmacies": 0,
+        "changed_pharmacies": 2542
+      },
+      "errors": [
+        "2026-11-30 12:42:48 [WARNING]   Active pharmacies without HIRA ykiho: 60; samples=[{'id': 'PHMD119733020033084000002', 'name': '김상돈약국', 'sido': '서울', 'sigungu': '용산구', 'open_date': '1973-05-03', 'road_address': '서울특별시 용산구 한남1동 263-15'}, {'id': 'PHMD119954970018084000001', 'name': '명신약국', 'sido': '전남광주통합특별시', 'sigungu': '영광군', 'open_date': '1995-07-06', 'road_address': '전남광주통합특별시 영광군 영광읍 중앙로 165'}, {'id': 'PHMD119974040023084000001', 'name': '순리원약국', 'sido': '경기', 'sigungu': '하남시', 'open_date': '1997-01-15', 'road_address': '경기도 하남시 신장1로 24 (신장동)'}, {'id': 'PHMD120014810029084000008', 'name': '공한약국', 'sido': '전남광주통합특별시', 'sigungu': '여수시', 'open_date': '2001-06-14', 'road_address': '전남광주통합특별시 여수시 충무5길 14 (충무동)'}, {'id': 'PHMD120013860050084000005', 'name': '동이약국', 'sido': '경기', 'sigungu': '부천소사구', 'open_date': '2001-08-01', 'road_address': '경기도 부천시 소사구 경인로29번길 13 (송내동, 동신아파트)'}]"
+      ]
+    },
     {
       "id": "46255726689",
       "status": "failed",
@@ -1174,45 +1213,6 @@
       },
       "errors": [
         "2026-10-21 08:09:22 [WARNING]   Active pharmacies without HIRA ykiho: 63; samples=[{'id': 'PHMD119733020033084000002', 'name': '김상돈약국', 'sido': '서울', 'sigungu': '용산구', 'open_date': '1973-05-03', 'road_address': '서울특별시 용산구 한남1동 263-15'}, {'id': 'PHMD119954970018084000001', 'name': '명신약국', 'sido': '전남광주통합특별시', 'sigungu': '영광군', 'open_date': '1995-07-06', 'road_address': '전남광주통합특별시 영광군 영광읍 중앙로 165'}, {'id': 'PHMD119974040023084000001', 'name': '순리원약국', 'sido': '경기', 'sigungu': '하남시', 'open_date': '1997-01-15', 'road_address': '경기도 하남시 신장1로 24 (신장동)'}, {'id': 'PHMD120014810029084000008', 'name': '공한약국', 'sido': '전남광주통합특별시', 'sigungu': '여수시', 'open_date': '2001-06-14', 'road_address': '전남광주통합특별시 여수시 충무5길 14 (충무동)'}, {'id': 'PHMD120013860050084000005', 'name': '동이약국', 'sido': '경기', 'sigungu': '부천소사구', 'open_date': '2001-08-01', 'road_address': '경기도 부천시 소사구 경인로29번길 13 (송내동, 동신아파트)'}]"
-      ]
-    },
-    {
-      "id": "39390080499",
-      "status": "success",
-      "started_at": "2026-10-20 07:58:32",
-      "finished_at": "2026-10-20T08:10:02.655801+00:00",
-      "github_run_id": "39390080499",
-      "github_run_number": "170",
-      "github_sha": "7a253bf1edfa4d903d055279a58811175c62120e",
-      "github_ref": "main",
-      "github_actor": "caffeine-prn",
-      "github_run_url": "https://github.com/caffeine-prn/pharmacy-finder-rev/actions/runs/39390080499",
-      "exit_code": 0,
-      "markers_generated_at": "2026-10-20T08:10:02.313907+00:00",
-      "marker_count": 25911,
-      "source_counts": {
-        "localdata_pharmacies": 25923,
-        "localdata_animal_pharmacies": 13744,
-        "hira_pharmacies": 25854,
-        "hira_opclo_events": 0,
-        "hira_opclo_opened": 0,
-        "hira_opclo_closed": 0,
-        "hira_opclo_suspended": 0,
-        "hira_staff_lookup_candidates": 6,
-        "hira_staff_lookup_pharmacies": 6,
-        "hira_staff_lookup_rows": 6,
-        "hira_staff_lookup_errors": 0,
-        "nmc_pharmacies": 25434,
-        "matched_hira": 25859,
-        "unmatched_hira": 64,
-        "matched_animal": 10655,
-        "unmatched_animal": 2608,
-        "new_pharmacies": 1,
-        "closed_pharmacies": 0,
-        "changed_pharmacies": 4713
-      },
-      "errors": [
-        "2026-10-20 08:05:05 [WARNING]   Active pharmacies without HIRA ykiho: 64; samples=[{'id': 'PHMD119733020033084000002', 'name': '김상돈약국', 'sido': '서울', 'sigungu': '용산구', 'open_date': '1973-05-03', 'road_address': '서울특별시 용산구 한남1동 263-15'}, {'id': 'PHMD119954970018084000001', 'name': '명신약국', 'sido': '전남광주통합특별시', 'sigungu': '영광군', 'open_date': '1995-07-06', 'road_address': '전남광주통합특별시 영광군 영광읍 중앙로 165'}, {'id': 'PHMD119974040023084000001', 'name': '순리원약국', 'sido': '경기', 'sigungu': '하남시', 'open_date': '1997-01-15', 'road_address': '경기도 하남시 신장1로 24 (신장동)'}, {'id': 'PHMD120014810029084000008', 'name': '공한약국', 'sido': '전남광주통합특별시', 'sigungu': '여수시', 'open_date': '2001-06-14', 'road_address': '전남광주통합특별시 여수시 충무5길 14 (충무동)'}, {'id': 'PHMD120013860050084000005', 'name': '동이약국', 'sido': '경기', 'sigungu': '부천소사구', 'open_date': '2001-08-01', 'road_address': '경기도 부천시 소사구 경인로29번길 13 (송내동, 동신아파트)'}]"
       ]
     }
   ]
