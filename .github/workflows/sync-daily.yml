@@ -20,7 +20,7 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4
@@ -52,7 +52,13 @@ jobs:
           STAFF_XLSX_UPSERT_ENABLED: "false"
           STAFF_XLSX_SKIP_API_REFRESHED: "true"
           STAFF_LOOKUP_BASELINE_DATE: "2025-07-01"
-          STAFF_LOOKUP_DELAY_SECONDS: "0.15"
+          STAFF_LOOKUP_DELAY_SECONDS: "0.5"
+          STAFF_LOOKUP_TIMEOUT_SECONDS: "60"
+          STAFF_LOOKUP_MAX_RETRIES: "4"
+          HIRA_MAX_WORKERS: "1"
+          HIRA_DELAY_SECONDS: "0.5"
+          HIRA_TIMEOUT_SECONDS: "60"
+          HIRA_MAX_RETRIES: "4"
           STAFF_LOOKUP_ENABLED: ${{ inputs.allow_hira_snapshot_fallback == true && 'false' || 'true' }}
           HIRA_ALLOW_SNAPSHOT_FALLBACK: ${{ inputs.allow_hira_snapshot_fallback == true && 'true' || 'false' }}
 
@@ -64,7 +70,9 @@ jobs:
           python scripts/audit_missing_ykiho.py \
             --apply \
             --refresh-markers \
-            --delay 0.02 \
+            --delay 0.5 \
+            --max-workers 1 \
+            --timeout 60 \
             --json /tmp/missing-ykiho-audit.json \
             2>&1 | tee -a /tmp/sync-daily.log
           status=${PIPESTATUS[0]}

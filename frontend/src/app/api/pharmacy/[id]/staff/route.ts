@@ -1,9 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createServiceSupabase } from "@/lib/supabase/server";
 
+export const maxDuration = 60;
+
 const HIRA_STAFF_URL =
   "https://apis.data.go.kr/B551182/MadmDtlInfoService2.8/getEtcHstInfo2.8";
 const STAFF_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const HIRA_TOTAL_BUDGET_MS = 54_000;
+const HIRA_FIRST_ATTEMPT_TIMEOUT_MS = 25_000;
+const HIRA_RETRY_MIN_TIMEOUT_MS = 10_000;
+const HIRA_RETRY_MAX_TIMEOUT_MS = 26_000;
+const HIRA_CONGESTION_RETRY_DELAY_MS = 3_000;
+const HIRA_TIMEOUT_RETRY_DELAY_MS = 1_500;
+const HIRA_DELAYED_MESSAGE =
+  "심평원 서버 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요.";
+const PERMANENT_HIRA_CODES = new Set(["12", "20", "21", "22", "30", "31", "32"]);
+const CONGESTION_HIRA_CODES = new Set(["05", "99"]);
+const CONGESTION_KEYWORDS = [
+  "resourcelimitexception",
+  "dsopenapi",
+  "gateway timeout",
+  "service unavailable",
+  "too many",
+];
 
 type HiraStaffRow = {
   ykiho: string;
@@ -29,8 +48,11 @@ function getTag(xml: string, tag: string) {
 }
 
 function parseHiraStaffXml(xml: string) {
-  const resultCode = getTag(xml, "resultCode");
-  const resultMsg = getTag(xml, "resultMsg");
+  const resultCode = getTag(xml, "resultCode") || getTag(xml, "returnReasonCode");
+  const resultMsg =
+    getTag(xml, "resultMsg") ||
+    getTag(xml, "errMsg") ||
+    getTag(xml, "returnAuthMsg");
   const totalCount = Number.parseInt(getTag(xml, "totalCount") || "0", 10) || 0;
   const itemMatches = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)];
 
@@ -55,6 +77,163 @@ function parseHiraStaffXml(xml: string) {
   });
 
   return { resultCode, resultMsg, totalCount, rows };
+}
+
+function isCongestionText(text: string) {
+  const lowered = text.toLowerCase();
+  return CONGESTION_KEYWORDS.some((keyword) => lowered.includes(keyword));
+}
+
+function isTimeoutError(error: Error) {
+  return error.name === "TimeoutError" || error.name === "AbortError";
+}
+
+function getRetryDelayMs(defaultMs: number) {
+  const raw = process.env.HIRA_STAFF_RETRY_DELAY_MS;
+  if (!raw) return defaultMs;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : defaultMs;
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+type HiraFetchOutcome =
+  | { ok: true; parsed: ReturnType<typeof parseHiraStaffXml> }
+  | {
+      ok: false;
+      status: 502 | 503 | 504;
+      error: string;
+      upstreamStatus?: number;
+      resultCode?: string;
+    };
+
+async function fetchHiraStaffWithRetry(url: URL): Promise<HiraFetchOutcome> {
+  const startedAt = Date.now();
+  const maxAttempts = 2;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const elapsedMs = Date.now() - startedAt;
+    const remainingMs = HIRA_TOTAL_BUDGET_MS - elapsedMs;
+    const timeoutMs =
+      attempt === 0
+        ? Math.min(HIRA_FIRST_ATTEMPT_TIMEOUT_MS, remainingMs)
+        : Math.min(HIRA_RETRY_MAX_TIMEOUT_MS, remainingMs);
+
+    if (timeoutMs <= 0) {
+      return { ok: false, status: 504, error: HIRA_DELAYED_MESSAGE };
+    }
+
+    let hiraResponse: Response;
+    let xml: string;
+    try {
+      hiraResponse = await fetch(url, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      xml = await hiraResponse.text();
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      if (isTimeoutError(error)) {
+        const retryDelayMs = getRetryDelayMs(HIRA_TIMEOUT_RETRY_DELAY_MS);
+        const canRetry =
+          attempt + 1 < maxAttempts &&
+          HIRA_TOTAL_BUDGET_MS - (Date.now() - startedAt) - retryDelayMs >=
+            HIRA_RETRY_MIN_TIMEOUT_MS;
+        if (canRetry) {
+          if (retryDelayMs > 0) await sleep(retryDelayMs);
+          continue;
+        }
+        return { ok: false, status: 504, error: HIRA_DELAYED_MESSAGE };
+      }
+      return {
+        ok: false,
+        status: 502,
+        error: "HIRA 인력정보 서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+      };
+    }
+
+    if (!hiraResponse.ok) {
+      const parsedErr = xml.trim().startsWith("<") ? parseHiraStaffXml(xml) : null;
+      const errCode = parsedErr?.resultCode || "";
+      const isPermanent = PERMANENT_HIRA_CODES.has(errCode);
+      const isTimeoutStatus = hiraResponse.status === 504 || hiraResponse.status === 408;
+      const isCongestionStatus =
+        !isPermanent &&
+        (hiraResponse.status === 502 ||
+          hiraResponse.status === 503 ||
+          hiraResponse.status === 429 ||
+          CONGESTION_HIRA_CODES.has(errCode) ||
+          isCongestionText(parsedErr?.resultMsg || xml));
+
+      if (!isPermanent && (isTimeoutStatus || isCongestionStatus)) {
+        const retryDelayMs = getRetryDelayMs(
+          isTimeoutStatus ? HIRA_TIMEOUT_RETRY_DELAY_MS : HIRA_CONGESTION_RETRY_DELAY_MS
+        );
+        const canRetry =
+          attempt + 1 < maxAttempts &&
+          HIRA_TOTAL_BUDGET_MS - (Date.now() - startedAt) - retryDelayMs >=
+            HIRA_RETRY_MIN_TIMEOUT_MS;
+        if (canRetry) {
+          if (retryDelayMs > 0) await sleep(retryDelayMs);
+          continue;
+        }
+        return {
+          ok: false,
+          status: isTimeoutStatus ? 504 : 503,
+          error: HIRA_DELAYED_MESSAGE,
+          upstreamStatus: hiraResponse.status,
+          ...(errCode ? { resultCode: errCode } : {}),
+        };
+      }
+
+      return {
+        ok: false,
+        status: 502,
+        error: "HIRA 인력정보 조회에 실패했습니다. 기존 정보는 유지됩니다.",
+        upstreamStatus: hiraResponse.status,
+      };
+    }
+
+    const parsed = parseHiraStaffXml(xml);
+    if (parsed.resultCode === "00") {
+      return { ok: true, parsed };
+    }
+
+    const isPermanent = PERMANENT_HIRA_CODES.has(parsed.resultCode);
+    const isCongestion =
+      !isPermanent &&
+      (CONGESTION_HIRA_CODES.has(parsed.resultCode) ||
+        isCongestionText(parsed.resultMsg));
+
+    if (isCongestion) {
+      const retryDelayMs = getRetryDelayMs(HIRA_CONGESTION_RETRY_DELAY_MS);
+      const canRetry =
+        attempt + 1 < maxAttempts &&
+        HIRA_TOTAL_BUDGET_MS - (Date.now() - startedAt) - retryDelayMs >=
+          HIRA_RETRY_MIN_TIMEOUT_MS;
+      if (canRetry) {
+        if (retryDelayMs > 0) await sleep(retryDelayMs);
+        continue;
+      }
+      return {
+        ok: false,
+        status: 503,
+        error: HIRA_DELAYED_MESSAGE,
+        resultCode: parsed.resultCode,
+      };
+    }
+
+    return {
+      ok: false,
+      status: 502,
+      error: "HIRA 인력정보 응답을 확인할 수 없습니다. 기존 정보는 유지됩니다.",
+      resultCode: parsed.resultCode,
+    };
+  }
+
+  return { ok: false, status: 504, error: HIRA_DELAYED_MESSAGE };
 }
 
 function withServiceKey(apiKey: string) {
@@ -277,35 +456,18 @@ export async function POST(
   url.searchParams.set("numOfRows", "100");
   url.searchParams.set("ykiho", pharmacy.ykiho);
 
-  let hiraResponse: Response;
-  let xml: string;
-  try {
-    hiraResponse = await fetch(url, {
-      cache: "no-store",
-      signal: AbortSignal.timeout(15_000),
-    });
-    xml = await hiraResponse.text();
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    return NextResponse.json(
-      { error: "HIRA 인력정보 서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요." },
-      { status: 502 }
-    );
+  const outcome = await fetchHiraStaffWithRetry(url);
+  if (!outcome.ok) {
+    const body: Record<string, string | number> = { error: outcome.error };
+    if (outcome.upstreamStatus !== undefined) {
+      body.status = outcome.upstreamStatus;
+    }
+    if (outcome.resultCode) {
+      body.resultCode = outcome.resultCode;
+    }
+    return NextResponse.json(body, { status: outcome.status });
   }
-  if (!hiraResponse.ok) {
-    return NextResponse.json(
-      { error: "HIRA 인력정보 조회에 실패했습니다. 기존 정보는 유지됩니다.", status: hiraResponse.status },
-      { status: 502 }
-    );
-  }
-
-  const parsed = parseHiraStaffXml(xml);
-  if (parsed.resultCode !== "00") {
-    return NextResponse.json(
-      { error: "HIRA 인력정보 응답을 확인할 수 없습니다. 기존 정보는 유지됩니다.", resultCode: parsed.resultCode },
-      { status: 502 }
-    );
-  }
+  const { parsed } = outcome;
 
   const fetchedAt = new Date().toISOString();
   const rows = parsed.rows.filter((row) => row.ykiho);

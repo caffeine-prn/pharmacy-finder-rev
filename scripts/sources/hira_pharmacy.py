@@ -1,5 +1,7 @@
 import csv
+import random
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -9,6 +11,181 @@ from datetime import date, datetime
 
 OPCLO_BASE_URL = "https://apis.data.go.kr/B551182/yadmOpCloInfoService2/getHospPharmacyOpCloList1"
 PHARMACY_BASE_URL = "https://apis.data.go.kr/B551182/pharmacyInfoService/getParmacyBasisList"
+
+DEFAULT_HIRA_TIMEOUT_SECONDS = 60.0
+DEFAULT_HIRA_DELAY_SECONDS = 0.5
+DEFAULT_HIRA_MAX_RETRIES = 4
+DEFAULT_HIRA_MAX_WORKERS = 1
+RETRY_BACKOFF_SCHEDULE_SECONDS = (5.0, 15.0, 30.0, 45.0)
+PERMANENT_HIRA_RESULT_CODES = frozenset({"12", "20", "21", "22", "30", "31", "32"})
+CONGESTION_HIRA_RESULT_CODES = frozenset({"05", "99"})
+CONGESTION_HIRA_KEYWORDS = (
+    "resourcelimitexception",
+    "dsopenapi",
+    "service_access_denied_error",
+    "limited_number_of_service_requests",
+    "gateway timeout",
+    "service unavailable",
+    "too many",
+)
+
+
+class HiraAPIError(ValueError):
+    """Safe HIRA upstream failure that never leaks API keys or raw URLs."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        *,
+        permanent: bool = False,
+        congestion: bool = False,
+    ) -> None:
+        self.code = code
+        self.detail = message
+        self.permanent = permanent
+        self.congestion = congestion
+        label = f"HIRA API error ({code})"
+        if message:
+            label = f"{label}: {message}"
+        super().__init__(label)
+
+
+def _is_congestion_message(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(keyword in lowered for keyword in CONGESTION_HIRA_KEYWORDS)
+
+
+def _retry_backoff_seconds(
+    attempt: int,
+    *,
+    jitter_ratio: float = 0.25,
+    congestion: bool = False,
+) -> float:
+    idx = min(max(attempt, 0), len(RETRY_BACKOFF_SCHEDULE_SECONDS) - 1)
+    base = RETRY_BACKOFF_SCHEDULE_SECONDS[idx]
+    if congestion and attempt == 0:
+        base = max(base, 5.0)
+    jitter = random.uniform(0.0, base * jitter_ratio) if jitter_ratio > 0 else 0.0
+    return round(base + jitter, 2)
+
+
+def _extract_hira_xml_error(root: ET.Element) -> HiraAPIError | None:
+    result_code = (
+        root.findtext(".//resultCode")
+        or root.findtext(".//returnReasonCode")
+        or ""
+    ).strip()
+    if result_code == "00":
+        return None
+    result_msg = (
+        root.findtext(".//resultMsg")
+        or root.findtext(".//errMsg")
+        or root.findtext(".//returnAuthMsg")
+        or "unknown"
+    ).strip()
+    safe_code = result_code if result_code.isdigit() else "invalid_response"
+    permanent = result_code in PERMANENT_HIRA_RESULT_CODES
+    congestion = (
+        result_code in CONGESTION_HIRA_RESULT_CODES
+        or _is_congestion_message(result_msg)
+    )
+    return HiraAPIError(
+        safe_code,
+        result_msg[:160],
+        permanent=permanent,
+        congestion=congestion,
+    )
+
+
+def _classify_http_error(error: urllib.error.HTTPError) -> HiraAPIError:
+    status = error.code
+    permanent = 400 <= status < 500 and status not in {400, 408, 429}
+    congestion = status in {408, 429, 500, 502, 503, 504}
+    failure = HiraAPIError(
+        f"HTTP_{status}",
+        f"HTTP {status}",
+        permanent=permanent,
+        congestion=congestion,
+    )
+    try:
+        body = error.read(65536).decode("utf-8", errors="replace")
+        if body.strip().startswith("<"):
+            root = ET.fromstring(body)
+            detail = _extract_hira_xml_error(root)
+            if detail and detail.code != "invalid_response":
+                failure = HiraAPIError(
+                    f"HTTP_{status}/API_{detail.code}",
+                    detail.detail,
+                    permanent=permanent or detail.permanent,
+                    congestion=congestion or detail.congestion,
+                )
+        elif _is_congestion_message(body):
+            failure = HiraAPIError(
+                f"HTTP_{status}",
+                "upstream congestion",
+                permanent=False,
+                congestion=True,
+            )
+    except (ET.ParseError, UnicodeError, OSError, ValueError):
+        pass
+    finally:
+        error.close()
+    return failure
+
+
+def _fetch_xml_with_retry(
+    url: str,
+    *,
+    label: str,
+    max_retries: int = DEFAULT_HIRA_MAX_RETRIES,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
+) -> str:
+    attempts = max(1, max_retries)
+    for attempt in range(attempts):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                xml_text = resp.read().decode("utf-8")
+            root = ET.fromstring(xml_text)
+            xml_error = _extract_hira_xml_error(root)
+            if xml_error is not None:
+                raise xml_error
+            return xml_text
+        except urllib.error.HTTPError as error:
+            failure = _classify_http_error(error)
+            if failure.permanent or attempt >= attempts - 1:
+                raise failure from None
+            wait = _retry_backoff_seconds(attempt, congestion=failure.congestion)
+            print(
+                f"  {label} attempt {attempt + 1}/{attempts} failed: {failure}, retrying in {wait:.1f}s...",
+                flush=True,
+            )
+            time.sleep(wait)
+        except HiraAPIError as error:
+            if error.permanent or attempt >= attempts - 1:
+                raise
+            wait = _retry_backoff_seconds(attempt, congestion=error.congestion)
+            print(
+                f"  {label} attempt {attempt + 1}/{attempts} failed: {error}, retrying in {wait:.1f}s...",
+                flush=True,
+            )
+            time.sleep(wait)
+        except (urllib.error.URLError, TimeoutError, OSError, ET.ParseError, UnicodeError) as error:
+            failure = HiraAPIError(
+                type(error).__name__,
+                permanent=False,
+                congestion=isinstance(error, TimeoutError),
+            )
+            if attempt >= attempts - 1:
+                raise failure from None
+            wait = _retry_backoff_seconds(attempt, congestion=failure.congestion)
+            print(
+                f"  {label} attempt {attempt + 1}/{attempts} failed: {failure}, retrying in {wait:.1f}s...",
+                flush=True,
+            )
+            time.sleep(wait)
+    raise HiraAPIError("invalid_retry_limit", permanent=True)
 
 
 def _blank_to_none(value: str | None):
@@ -27,10 +204,10 @@ def _parse_yyyymmdd(value: str | None):
 
 def parse_hira_xml(xml_text: str) -> tuple[list[dict], int]:
     root = ET.fromstring(xml_text)
-    result_code = root.findtext(".//resultCode", "")
-    if result_code != "00":
-        raise ValueError(f"HIRA API error: {root.findtext('.//resultMsg', 'unknown')}")
-    total_count = int(root.findtext(".//totalCount", "0"))
+    xml_error = _extract_hira_xml_error(root)
+    if xml_error is not None:
+        raise xml_error
+    total_count = int(root.findtext(".//totalCount", "0") or "0")
     items = []
     for item in root.findall(".//item"):
         x_pos = item.findtext("XPos", "")
@@ -56,33 +233,54 @@ def _fetch_hira_page(
     page: int,
     page_size: int,
     max_retries: int,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
 ) -> tuple[list[dict], int]:
     url = f"{base_url}?ServiceKey={encoded_key}&pageNo={page}&numOfRows={page_size}"
-    for attempt in range(max_retries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                xml_text = resp.read().decode("utf-8")
-            return parse_hira_xml(xml_text)
-        except Exception as e:
-            if attempt < max_retries - 1:
-                wait = min(60, (2 ** attempt) * 5)
-                print(f"  HIRA page {page} attempt {attempt+1} failed: {e}, retrying in {wait}s...")
-                time.sleep(wait)
-            else:
-                raise
-    return [], 0
+    xml_text = _fetch_xml_with_retry(
+        url,
+        label=f"HIRA page {page}",
+        max_retries=max_retries,
+        timeout=timeout,
+    )
+    return parse_hira_xml(xml_text)
+
+
+def fetch_hira_pharmacies_by_name(
+    api_key: str,
+    name: str,
+    page_size: int = 100,
+    max_retries: int = DEFAULT_HIRA_MAX_RETRIES,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
+) -> list[dict]:
+    encoded_key = urllib.parse.quote(api_key, safe="")
+    query = urllib.parse.urlencode({
+        "pageNo": "1",
+        "numOfRows": str(page_size),
+        "yadmNm": name,
+    })
+    url = f"{PHARMACY_BASE_URL}?ServiceKey={encoded_key}&{query}"
+    xml_text = _fetch_xml_with_retry(
+        url,
+        label=f"HIRA search({name})",
+        max_retries=max_retries,
+        timeout=timeout,
+    )
+    items, _ = parse_hira_xml(xml_text)
+    return items
 
 
 def fetch_all_hira_pharmacies(
     api_key: str,
     page_size: int = 1000,
-    delay: float = 0.25,
-    max_retries: int = 5,
-    max_workers: int = 2,
+    delay: float = DEFAULT_HIRA_DELAY_SECONDS,
+    max_retries: int = DEFAULT_HIRA_MAX_RETRIES,
+    max_workers: int = DEFAULT_HIRA_MAX_WORKERS,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
 ) -> list[dict]:
     encoded_key = urllib.parse.quote(api_key, safe="")
-    first_items, total_count = _fetch_hira_page(PHARMACY_BASE_URL, encoded_key, 1, page_size, max_retries)
+    first_items, total_count = _fetch_hira_page(
+        PHARMACY_BASE_URL, encoded_key, 1, page_size, max_retries, timeout=timeout
+    )
     all_items = first_items[:]
     print(f"  HIRA page 1: {len(all_items)}/{total_count}", flush=True)
     if len(all_items) >= total_count:
@@ -90,9 +288,28 @@ def fetch_all_hira_pharmacies(
 
     total_pages = (total_count + page_size - 1) // page_size
     workers = max(1, min(max_workers, total_pages - 1))
+    if workers == 1:
+        for page in range(2, total_pages + 1):
+            if delay:
+                time.sleep(delay)
+            items, _ = _fetch_hira_page(
+                PHARMACY_BASE_URL, encoded_key, page, page_size, max_retries, timeout=timeout
+            )
+            all_items.extend(items)
+            print(f"  HIRA page {page}: {len(all_items)}/{total_count}", flush=True)
+        return all_items
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            executor.submit(_fetch_hira_page, PHARMACY_BASE_URL, encoded_key, page, page_size, max_retries): page
+            executor.submit(
+                _fetch_hira_page,
+                PHARMACY_BASE_URL,
+                encoded_key,
+                page,
+                page_size,
+                max_retries,
+                timeout,
+            ): page
             for page in range(2, total_pages + 1)
         }
         for future in as_completed(futures):
@@ -108,10 +325,10 @@ def fetch_all_hira_pharmacies(
 
 def parse_hira_opclo_xml(xml_text: str) -> tuple[list[dict], int]:
     root = ET.fromstring(xml_text)
-    result_code = root.findtext(".//resultCode", "")
-    if result_code != "00":
-        raise ValueError(f"HIRA op/clo API error: {root.findtext('.//resultMsg', 'unknown')}")
-    total_count = int(root.findtext(".//totalCount", "0"))
+    xml_error = _extract_hira_xml_error(root)
+    if xml_error is not None:
+        raise xml_error
+    total_count = int(root.findtext(".//totalCount", "0") or "0")
     items = []
     for item in root.findall(".//item"):
         event_type = item.findtext("estbCnclTp", "")
@@ -140,6 +357,7 @@ def _fetch_hira_opclo_page(
     opclo_type: str,
     crtr_ym: str,
     max_retries: int,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
 ) -> tuple[list[dict], int]:
     query = urllib.parse.urlencode({
         "pageNo": page,
@@ -149,20 +367,13 @@ def _fetch_hira_opclo_page(
         "opCloTp": opclo_type,
     })
     url = f"{OPCLO_BASE_URL}?ServiceKey={encoded_key}&{query}"
-    for attempt in range(max_retries):
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
-                xml_text = resp.read().decode("utf-8")
-            return parse_hira_opclo_xml(xml_text)
-        except Exception as e:
-            if attempt < max_retries - 1:
-                wait = (attempt + 1) * 5
-                print(f"  HIRA op/clo page {page} type {opclo_type} attempt {attempt+1} failed: {e}, retrying in {wait}s...")
-                time.sleep(wait)
-            else:
-                raise
-    return [], 0
+    xml_text = _fetch_xml_with_retry(
+        url,
+        label=f"HIRA op/clo page {page} type {opclo_type}",
+        max_retries=max_retries,
+        timeout=timeout,
+    )
+    return parse_hira_opclo_xml(xml_text)
 
 
 def _fetch_all_hira_opclo_type(
@@ -173,9 +384,10 @@ def _fetch_all_hira_opclo_type(
     delay: float,
     max_retries: int,
     max_workers: int,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
 ) -> list[dict]:
     first_items, total_count = _fetch_hira_opclo_page(
-        encoded_key, 1, page_size, opclo_type, crtr_ym, max_retries
+        encoded_key, 1, page_size, opclo_type, crtr_ym, max_retries, timeout=timeout
     )
     all_items = first_items[:]
     print(f"  HIRA op/clo type {opclo_type} page 1: {len(all_items)}/{total_count}", flush=True)
@@ -184,6 +396,17 @@ def _fetch_all_hira_opclo_type(
 
     total_pages = (total_count + page_size - 1) // page_size
     workers = max(1, min(max_workers, total_pages - 1))
+    if workers == 1:
+        for page in range(2, total_pages + 1):
+            if delay:
+                time.sleep(delay)
+            items, _ = _fetch_hira_opclo_page(
+                encoded_key, page, page_size, opclo_type, crtr_ym, max_retries, timeout=timeout
+            )
+            all_items.extend(items)
+            print(f"  HIRA op/clo type {opclo_type} page {page}: {len(all_items)}/{total_count}", flush=True)
+        return all_items
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
             executor.submit(
@@ -194,6 +417,7 @@ def _fetch_all_hira_opclo_type(
                 opclo_type,
                 crtr_ym,
                 max_retries,
+                timeout,
             ): page
             for page in range(2, total_pages + 1)
         }
@@ -231,9 +455,10 @@ def fetch_hira_opclo_events(
     until: date | None = None,
     crtr_ym: str | None = None,
     page_size: int = 1000,
-    delay: float = 0.1,
-    max_retries: int = 3,
-    max_workers: int = 4,
+    delay: float = DEFAULT_HIRA_DELAY_SECONDS,
+    max_retries: int = DEFAULT_HIRA_MAX_RETRIES,
+    max_workers: int = DEFAULT_HIRA_MAX_WORKERS,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
 ) -> list[dict]:
     """Fetch HIRA pharmacy opening/closing/suspension events.
 
@@ -244,7 +469,9 @@ def fetch_hira_opclo_events(
     encoded_key = urllib.parse.quote(api_key, safe="")
     crtr_ym = crtr_ym or datetime.now().strftime("%Y%m")
     all_events = []
-    for opclo_type in ("0", "1", "2", "3"):
+    for idx, opclo_type in enumerate(("0", "1", "2", "3")):
+        if idx > 0 and delay:
+            time.sleep(delay)
         events = _fetch_all_hira_opclo_type(
             encoded_key,
             opclo_type,
@@ -253,6 +480,7 @@ def fetch_hira_opclo_events(
             delay,
             max_retries,
             max_workers,
+            timeout=timeout,
         )
         all_events.extend(events)
     return filter_hira_opclo_events(all_events, since=since, until=until)

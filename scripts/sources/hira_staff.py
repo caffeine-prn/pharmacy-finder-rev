@@ -1,3 +1,4 @@
+import random
 import time
 import urllib.error
 import urllib.parse
@@ -8,15 +9,40 @@ import openpyxl
 
 
 STAFF_LOOKUP_URL = "https://apis.data.go.kr/B551182/MadmDtlInfoService2.8/getEtcHstInfo2.8"
+DEFAULT_STAFF_TIMEOUT_SECONDS = 60.0
+DEFAULT_STAFF_MAX_RETRIES = 4
+RETRY_BACKOFF_SCHEDULE_SECONDS = (5.0, 15.0, 30.0, 45.0)
+PERMANENT_RESULT_CODES = frozenset({"12", "20", "21", "22", "30", "31", "32"})
+CONGESTION_RESULT_CODES = frozenset({"05", "99"})
+CONGESTION_KEYWORDS = (
+    "resourcelimitexception",
+    "dsopenapi",
+    "gateway timeout",
+    "service unavailable",
+    "too many",
+)
 
 
 class HiraStaffAPIError(ValueError):
     """Safe upstream failure: never includes the authenticated URL or payload."""
 
-    def __init__(self, code: str, *, permanent: bool) -> None:
+    def __init__(self, code: str, *, permanent: bool, congestion: bool = False) -> None:
         self.code = code
         self.permanent = permanent
+        self.congestion = congestion
         super().__init__(f"HIRA staff API error ({code})")
+
+
+def _is_congestion_text(text: str) -> bool:
+    lowered = (text or "").lower()
+    return any(keyword in lowered for keyword in CONGESTION_KEYWORDS)
+
+
+def _retry_backoff_seconds(attempt: int, *, jitter_ratio: float = 0.25) -> float:
+    idx = min(max(attempt, 0), len(RETRY_BACKOFF_SCHEDULE_SECONDS) - 1)
+    base = RETRY_BACKOFF_SCHEDULE_SECONDS[idx]
+    jitter = random.uniform(0.0, base * jitter_ratio) if jitter_ratio > 0 else 0.0
+    return round(base + jitter, 2)
 
 
 def parse_staff_xlsx(path: str) -> dict[str, dict]:
@@ -51,11 +77,27 @@ def _text(item: ET.Element, tag: str) -> str:
 def parse_staff_lookup_xml(xml_text: str) -> tuple[list[dict], int]:
     """Parse HIRA on-demand staff XML from getEtcHstInfo2.8."""
     root = ET.fromstring(xml_text)
-    result_code = root.findtext(".//resultCode") or root.findtext(".//returnReasonCode", "")
+    result_code = (
+        root.findtext(".//resultCode")
+        or root.findtext(".//returnReasonCode")
+        or ""
+    ).strip()
     if result_code != "00":
+        result_msg = (
+            root.findtext(".//resultMsg")
+            or root.findtext(".//errMsg")
+            or root.findtext(".//returnAuthMsg")
+            or ""
+        ).strip()
         safe_code = result_code if result_code.isdigit() else "invalid_response"
+        congestion = (
+            result_code in CONGESTION_RESULT_CODES
+            or _is_congestion_text(result_msg)
+        )
         raise HiraStaffAPIError(
-            safe_code, permanent=result_code in {"12", "20", "21", "22", "30", "31", "32"},
+            safe_code,
+            permanent=result_code in PERMANENT_RESULT_CODES,
+            congestion=congestion,
         )
 
     total_count = int(root.findtext(".//totalCount", "0") or "0")
@@ -78,7 +120,8 @@ def fetch_staff_lookup(
     api_key: str,
     ykiho: str,
     page_size: int = 100,
-    max_retries: int = 3,
+    max_retries: int = DEFAULT_STAFF_MAX_RETRIES,
+    timeout: float = DEFAULT_STAFF_TIMEOUT_SECONDS,
 ) -> tuple[list[dict], int]:
     """Fetch current HIRA staff composition for one pharmacy ykiho."""
     encoded_key = urllib.parse.quote(api_key, safe="")
@@ -92,20 +135,33 @@ def fetch_staff_lookup(
     for attempt in range(max_retries):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=120) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 xml_text = resp.read().decode("utf-8")
             return parse_staff_lookup_xml(xml_text)
         except urllib.error.HTTPError as error:
             permanent = 400 <= error.code < 500 and error.code not in {400, 408, 429}
-            failure = HiraStaffAPIError(f"HTTP_{error.code}", permanent=permanent)
+            congestion = error.code in {408, 429, 500, 502, 503, 504}
+            failure = HiraStaffAPIError(
+                f"HTTP_{error.code}",
+                permanent=permanent,
+                congestion=congestion,
+            )
             try:
-                body = error.read(65536).decode("utf-8")
-                parse_staff_lookup_xml(body)
+                body = error.read(65536).decode("utf-8", errors="replace")
+                if body.strip().startswith("<"):
+                    parse_staff_lookup_xml(body)
+                elif _is_congestion_text(body):
+                    failure = HiraStaffAPIError(
+                        f"HTTP_{error.code}",
+                        permanent=False,
+                        congestion=True,
+                    )
             except HiraStaffAPIError as detail:
                 if detail.code != "invalid_response":
                     failure = HiraStaffAPIError(
                         f"HTTP_{error.code}/API_{detail.code}",
                         permanent=permanent or detail.permanent,
+                        congestion=congestion or detail.congestion,
                     )
             except (ET.ParseError, UnicodeError, OSError, ValueError):
                 pass
@@ -118,8 +174,12 @@ def fetch_staff_lookup(
                 raise
         except (urllib.error.URLError, TimeoutError, OSError, ET.ParseError, UnicodeError) as error:
             if attempt == max_retries - 1:
-                raise HiraStaffAPIError(type(error).__name__, permanent=False) from None
-        time.sleep((attempt + 1) * 3)
+                raise HiraStaffAPIError(
+                    type(error).__name__,
+                    permanent=False,
+                    congestion=isinstance(error, TimeoutError),
+                ) from None
+        time.sleep(_retry_backoff_seconds(attempt))
     raise HiraStaffAPIError("invalid_retry_limit", permanent=True)
 
 

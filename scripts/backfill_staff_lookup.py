@@ -43,7 +43,7 @@ def main() -> int:
     baseline_date = _date_env("STAFF_LOOKUP_BASELINE_DATE", DEFAULT_BASELINE_DATE)
     until_date = _date_env("STAFF_LOOKUP_UNTIL_DATE", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     limit = _int_env("STAFF_LOOKUP_LIMIT")
-    delay = _float_env("STAFF_LOOKUP_DELAY_SECONDS", 0.15)
+    delay = _float_env("STAFF_LOOKUP_DELAY_SECONDS", 0.5)
 
     client = get_client()
     candidates = fetch_staff_lookup_candidates(

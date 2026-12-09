@@ -118,7 +118,7 @@ def test_unknown_http_400_retries_without_aborting_batch(monkeypatch):
     monkeypatch.setattr(hira_staff.time, 'sleep', Mock())
     with pytest.raises(hira_staff.HiraStaffAPIError) as caught:
         hira_staff.fetch_staff_lookup('test-key', 'one')
-    assert request.call_count == 3
+    assert request.call_count == hira_staff.DEFAULT_STAFF_MAX_RETRIES
     assert not caught.value.permanent
     assert 'secret' not in str(caught.value)
 
@@ -140,3 +140,105 @@ def test_request_failure_does_not_skip_next_pharmacy(monkeypatch):
     assert metadata['failed'] == 1
     assert metadata['unprocessed'] == 0
     assert metadata['aborted'] is False
+
+
+def test_staff_lookup_retries_dsopenapi_504_timeout_with_backoff(monkeypatch):
+    dsopenapi_xml = (
+        b'<response><header><resultCode>99</resultCode>'
+        b'<resultMsg>ResourceLimitException: dsOpenapi</resultMsg></header></response>'
+    )
+    ok_xml = b'<response><header><resultCode>00</resultCode></header><body><totalCount>0</totalCount></body></response>'
+    timeouts = []
+
+    def fake_urlopen(req, timeout=None):
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            return BytesIO(dsopenapi_xml)
+        if len(timeouts) == 2:
+            raise HTTPError(req.full_url, 504, 'Gateway Timeout', {}, BytesIO(b''))
+        if len(timeouts) == 3:
+            raise TimeoutError('read timed out')
+        return BytesIO(ok_xml)
+
+    sleeps = []
+    monkeypatch.setattr(hira_staff.urllib.request, 'urlopen', fake_urlopen)
+    monkeypatch.setattr(hira_staff.time, 'sleep', sleeps.append)
+    monkeypatch.setattr(hira_staff.random, 'uniform', lambda a, b: 0.0)
+
+    rows, total_count = hira_staff.fetch_staff_lookup('test-key', 'YK-TEST')
+
+    assert rows == []
+    assert total_count == 0
+    assert timeouts == [60.0, 60.0, 60.0, 60.0]
+    assert sleeps == [5.0, 15.0, 30.0]
+
+
+def test_batch_cooldown_and_circuit_breaker_on_consecutive_errors(monkeypatch):
+    monkeypatch.setenv('DRUG_API_KEY', 'test-key')
+    monkeypatch.setenv('STAFF_LOOKUP_DELAY_SECONDS', '0')
+    monkeypatch.setenv('STAFF_LOOKUP_COOLDOWN_AFTER', '2')
+    monkeypatch.setenv('STAFF_LOOKUP_COOLDOWN_SECONDS', '12')
+    monkeypatch.setenv('STAFF_LOOKUP_CIRCUIT_BREAKER_THRESHOLD', '4')
+    monkeypatch.setenv('STAFF_LOOKUP_FAIL_ON_ERROR', 'false')
+
+    candidates = [{'id': str(i), 'ykiho': f'YK-{i}'} for i in range(6)]
+    monkeypatch.setattr(batch, 'get_client', Mock())
+    monkeypatch.setattr(batch, 'fetch_staff_lookup_due_candidates', Mock(return_value=candidates))
+    fetch = Mock(side_effect=[
+        ([], 0),  # success resets counter
+        hira_staff.HiraStaffAPIError('99', permanent=False, congestion=True),
+        hira_staff.HiraStaffAPIError('HTTP_504', permanent=False, congestion=True),  # triggers 1st cooldown
+        hira_staff.HiraStaffAPIError('TimeoutError', permanent=False, congestion=True),
+        hira_staff.HiraStaffAPIError('99', permanent=False, congestion=True),  # triggers circuit breaker
+        ([], 0),  # should not be reached
+    ])
+    monkeypatch.setattr(batch, 'fetch_staff_lookup', fetch)
+    monkeypatch.setattr(batch, 'upsert_staff_lookup_result', Mock(return_value=0))
+    sleeps = []
+    monkeypatch.setattr(batch.time, 'sleep', sleeps.append)
+    monkeypatch.setattr(batch, 'update_freshness', Mock())
+    sync = Mock()
+    monkeypatch.setattr(batch, 'log_sync', sync)
+
+    result = batch.main()
+
+    assert result == 1
+    assert fetch.call_count == 5
+    assert sleeps == [12.0]
+    metadata = sync.call_args.kwargs['metadata']
+    assert metadata['looked_up'] == 1
+    assert metadata['failed'] == 4
+    assert metadata['unprocessed'] == 1
+    assert metadata['aborted'] is True
+    assert metadata['circuit_broken'] is True
+    assert metadata['stopped_reason'] == 'circuit_breaker'
+    assert metadata['cooldown_count'] == 1
+
+
+def test_batch_stops_gracefully_on_time_budget(monkeypatch):
+    monkeypatch.setenv('DRUG_API_KEY', 'test-key')
+    monkeypatch.setenv('STAFF_LOOKUP_DELAY_SECONDS', '0')
+    monkeypatch.setenv('STAFF_LOOKUP_MAX_RUNTIME_SECONDS', '10')
+    monkeypatch.setenv('STAFF_LOOKUP_FAIL_ON_ERROR', 'true')
+
+    candidates = [{'id': '1', 'ykiho': 'YK-1'}, {'id': '2', 'ykiho': 'YK-2'}]
+    monkeypatch.setattr(batch, 'get_client', Mock())
+    monkeypatch.setattr(batch, 'fetch_staff_lookup_due_candidates', Mock(return_value=candidates))
+    monkeypatch.setattr(batch, 'fetch_staff_lookup', Mock(return_value=([], 0)))
+    monkeypatch.setattr(batch, 'upsert_staff_lookup_result', Mock(return_value=0))
+    # perf_counter: start=0, stage1_start=0, stage1_end=1, stage2_start=1, loop1=2, loop2=15(over budget), stage2_end=15, ...
+    ticks = iter([0.0, 0.0, 1.0, 1.0, 2.0, 15.0, 15.0, 15.0, 15.0])
+    monkeypatch.setattr(batch.time, 'perf_counter', lambda: next(ticks, 15.0))
+    monkeypatch.setattr(batch, 'update_freshness', Mock())
+    sync = Mock()
+    monkeypatch.setattr(batch, 'log_sync', sync)
+
+    result = batch.main()
+
+    assert result == 0
+    assert sync.call_args.args[3] == 'partial'
+    metadata = sync.call_args.kwargs['metadata']
+    assert metadata['looked_up'] == 1
+    assert metadata['unprocessed'] == 1
+    assert metadata['aborted'] is False
+    assert metadata['stopped_reason'] == 'time_budget'

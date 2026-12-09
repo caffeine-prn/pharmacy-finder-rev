@@ -102,10 +102,14 @@ export function HiraStaffLookup({ pharmacy }: HiraStaffLookupProps) {
       const response = await fetch(`/api/pharmacy/${pharmacy.id}/staff`, {
         method: "POST",
       });
-      const payload = await response.json();
+      const payload = await response.json().catch(() => null);
 
       if (!response.ok) {
-        throw new Error(payload.error || "인력 조회에 실패했습니다.");
+        const fallbackMessage =
+          response.status === 503 || response.status === 504
+            ? "심평원 서버 응답이 지연되고 있습니다. 잠시 후 다시 시도해 주세요."
+            : "인력 조회에 실패했습니다.";
+        throw new Error(payload?.error || fallbackMessage);
       }
 
       setResult(payload);
@@ -213,6 +217,15 @@ export function HiraStaffLookup({ pharmacy }: HiraStaffLookupProps) {
           </p>
         ) : null}
       </div>
+
+      {loading && (
+        <div className="flex items-start gap-2 rounded-lg bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800">
+          <ArrowClockwise size={15} className="mt-0.5 flex-shrink-0 animate-spin" />
+          <span>
+            심평원 서버에서 최신 인력 정보를 불러오는 중입니다. 응답까지 최대 1분 정도 걸릴 수 있습니다.
+          </span>
+        </div>
+      )}
 
       {error && (
         <div className="flex items-start gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-700">

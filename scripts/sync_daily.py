@@ -11,13 +11,24 @@ from utils.logger import setup_logger
 from sources.localdata import download_and_parse_pharmacy, download_and_parse_animal
 from sources.mois_api import fetch_mois_records
 from sources.hira_pharmacy import (
+    DEFAULT_HIRA_DELAY_SECONDS,
+    DEFAULT_HIRA_MAX_RETRIES,
+    DEFAULT_HIRA_MAX_WORKERS,
+    DEFAULT_HIRA_TIMEOUT_SECONDS,
     fetch_all_hira_pharmacies,
     fetch_hira_opclo_events,
     load_hira_snapshot_csv,
     opclo_events_as_hira_candidates,
 )
 from sources.nmc_pharmacy import fetch_all_nmc_pharmacies
-from sources.hira_staff import fetch_staff_lookup, parse_staff_xlsx, sum_staff_count
+from sources.hira_staff import (
+    DEFAULT_STAFF_MAX_RETRIES,
+    DEFAULT_STAFF_TIMEOUT_SECONDS,
+    HiraStaffAPIError,
+    fetch_staff_lookup,
+    parse_staff_xlsx,
+    sum_staff_count,
+)
 from transform.coordinate import convert_batch
 from transform.matcher import (
     apply_hira_opclo_status,
@@ -197,7 +208,12 @@ def _run_initial_staff_lookup(client, api_key: str, today_date: date, all_pharma
 
     baseline_date = _parse_date_env("STAFF_LOOKUP_BASELINE_DATE", DEFAULT_STAFF_LOOKUP_BASELINE_DATE)
     limit = _parse_int_env("STAFF_LOOKUP_LIMIT")
-    delay = _parse_float_env("STAFF_LOOKUP_DELAY_SECONDS", 0.15)
+    delay = _parse_float_env("STAFF_LOOKUP_DELAY_SECONDS", 0.5)
+    timeout = _parse_float_env("STAFF_LOOKUP_TIMEOUT_SECONDS", DEFAULT_STAFF_TIMEOUT_SECONDS)
+    max_retries = _parse_int_env("STAFF_LOOKUP_MAX_RETRIES", DEFAULT_STAFF_MAX_RETRIES) or DEFAULT_STAFF_MAX_RETRIES
+    cooldown_after = _parse_int_env("STAFF_LOOKUP_COOLDOWN_AFTER", 3) or 3
+    cooldown_seconds = _parse_float_env("STAFF_LOOKUP_COOLDOWN_SECONDS", 30.0)
+    circuit_breaker_threshold = _parse_int_env("STAFF_LOOKUP_CIRCUIT_BREAKER_THRESHOLD", 10) or 10
 
     candidates = fetch_staff_lookup_candidates(
         client,
@@ -213,10 +229,16 @@ def _run_initial_staff_lookup(client, api_key: str, today_date: date, all_pharma
     looked_up = 0
     raw_rows = 0
     failed = 0
+    consecutive_errors = 0
     updates_by_ykiho = {}
     for index, pharmacy in enumerate(candidates, start=1):
         try:
-            rows, total_count = fetch_staff_lookup(api_key, pharmacy["ykiho"])
+            rows, total_count = fetch_staff_lookup(
+                api_key,
+                pharmacy["ykiho"],
+                max_retries=max_retries,
+                timeout=timeout,
+            )
             row_count = upsert_staff_lookup_result(client, pharmacy, rows, total_count)
             pharmacist_count = sum_staff_count(rows, "071", "약사")
             herbal_pharmacist_count = sum_staff_count(rows, "072", "한약사")
@@ -228,16 +250,32 @@ def _run_initial_staff_lookup(client, api_key: str, today_date: date, all_pharma
             }
             looked_up += 1
             raw_rows += row_count
+            consecutive_errors = 0
             if index % 25 == 0 or index == len(candidates):
                 log.info(f"  HIRA staff lookup progress: {index}/{len(candidates)}")
             if delay:
                 time.sleep(delay)
         except Exception as e:
             failed += 1
+            consecutive_errors += 1
             log.warning(
                 "  HIRA staff lookup failed "
                 f"for {pharmacy.get('name', '')} ({pharmacy.get('id', '')}): {e}"
             )
+            if isinstance(e, HiraStaffAPIError) and e.permanent:
+                log.error("  HIRA staff lookup stopped: permanent upstream error")
+                break
+            if consecutive_errors >= circuit_breaker_threshold:
+                log.error(
+                    f"  HIRA staff lookup stopped: {consecutive_errors} consecutive errors"
+                )
+                break
+            if consecutive_errors % cooldown_after == 0 and cooldown_seconds > 0:
+                log.warning(
+                    f"  HIRA staff lookup cooling down for {cooldown_seconds:.1f}s "
+                    f"after {consecutive_errors} consecutive errors"
+                )
+                time.sleep(cooldown_seconds)
 
     if updates_by_ykiho:
         for pharmacy in all_pharmacies:
@@ -402,17 +440,28 @@ def main():
     min_hira_match_ratio = _parse_float_env("MIN_HIRA_MATCH_RATIO", DEFAULT_MIN_HIRA_MATCH_RATIO)
     min_herbal_pharmacies = _parse_int_env("MIN_HERBAL_PHARMACIES", DEFAULT_MIN_HERBAL_PHARMACIES) or DEFAULT_MIN_HERBAL_PHARMACIES
     allow_hira_snapshot_fallback = _parse_bool_env("HIRA_ALLOW_SNAPSHOT_FALLBACK", False)
-    hira_max_workers = _parse_int_env("HIRA_MAX_WORKERS", 2) or 2
-    hira_max_retries = _parse_int_env("HIRA_MAX_RETRIES", 2 if allow_hira_snapshot_fallback else 5) or 2
+    hira_max_workers = _parse_int_env("HIRA_MAX_WORKERS", DEFAULT_HIRA_MAX_WORKERS) or DEFAULT_HIRA_MAX_WORKERS
+    hira_max_retries = _parse_int_env("HIRA_MAX_RETRIES", 2 if allow_hira_snapshot_fallback else DEFAULT_HIRA_MAX_RETRIES) or 2
+    hira_delay = _parse_float_env("HIRA_DELAY_SECONDS", DEFAULT_HIRA_DELAY_SECONDS)
+    hira_timeout = _parse_float_env("HIRA_TIMEOUT_SECONDS", DEFAULT_HIRA_TIMEOUT_SECONDS)
     used_hira_snapshot_fallback = False
 
     log.info("Step 2: Fetching HIRA pharmacy API...")
-    stage = stages.start("hira_pharmacy", "HIRA 약국 기본목록 수집")
+    stage = stages.start(
+        "hira_pharmacy",
+        "HIRA 약국 기본목록 수집",
+        max_workers=hira_max_workers,
+        max_retries=hira_max_retries,
+        delay_seconds=hira_delay,
+        timeout_seconds=hira_timeout,
+    )
     try:
         hira_pharmacies = fetch_all_hira_pharmacies(
             api_key,
+            delay=hira_delay,
             max_retries=hira_max_retries,
             max_workers=hira_max_workers,
+            timeout=hira_timeout,
         )
         log.info(f"  HIRA pharmacies: {len(hira_pharmacies)}")
         stages.success(stage, count=len(hira_pharmacies))
@@ -468,6 +517,10 @@ def main():
             api_key,
             since=hira_baseline_date,
             until=today_date,
+            delay=hira_delay,
+            max_retries=hira_max_retries,
+            max_workers=hira_max_workers,
+            timeout=hira_timeout,
         )
         hira_opclo_candidates = opclo_events_as_hira_candidates(hira_opclo_events)
         hira_pharmacies_for_match = hira_pharmacies + hira_opclo_candidates

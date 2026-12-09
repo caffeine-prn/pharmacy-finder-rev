@@ -21,7 +21,15 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from load.cdn_json import generate_markers_json
-from sources.hira_pharmacy import fetch_all_hira_pharmacies
+from sources.hira_pharmacy import (
+    DEFAULT_HIRA_DELAY_SECONDS,
+    DEFAULT_HIRA_MAX_RETRIES,
+    DEFAULT_HIRA_MAX_WORKERS,
+    DEFAULT_HIRA_TIMEOUT_SECONDS,
+    fetch_all_hira_pharmacies,
+    fetch_hira_pharmacies_by_name,
+    parse_hira_xml,
+)
 from transform.matcher import match_localdata_to_hira
 from transform.normalizer import normalize_name
 
@@ -99,42 +107,24 @@ def _db_fetch_all(path: str, params: dict[str, str], page_size: int = 1000) -> l
 
 
 def _parse_hira_items(xml_text: str) -> list[dict]:
-    root = ET.fromstring(xml_text)
-    result_code = root.findtext(".//resultCode", "")
-    if result_code != "00":
-        raise RuntimeError(f"HIRA API error: {root.findtext('.//resultMsg', 'unknown')}")
-    items = []
-    for item in root.findall(".//item"):
-        x_pos = item.findtext("XPos", "")
-        y_pos = item.findtext("YPos", "")
-        items.append({
-            "ykiho": item.findtext("ykiho", ""),
-            "name": item.findtext("yadmNm", ""),
-            "category": item.findtext("clCdNm", ""),
-            "sido": item.findtext("sidoCdNm", ""),
-            "sigungu": item.findtext("sgguCdNm", ""),
-            "address": item.findtext("addr", ""),
-            "phone": item.findtext("telno", ""),
-            "open_date": item.findtext("estbDd", ""),
-            "longitude": float(x_pos) if x_pos else None,
-            "latitude": float(y_pos) if y_pos else None,
-        })
+    items, _ = parse_hira_xml(xml_text)
     return items
 
 
-def _hira_search(api_key: str, name: str, page_size: int = 100) -> list[dict]:
-    query = urllib.parse.urlencode({
-        "ServiceKey": api_key,
-        "pageNo": "1",
-        "numOfRows": str(page_size),
-        "yadmNm": name,
-    })
-    req = urllib.request.Request(
-        f"{PHARMACY_BASE_URL}?{query}",
-        headers={"User-Agent": "Mozilla/5.0"},
+def _hira_search(
+    api_key: str,
+    name: str,
+    page_size: int = 100,
+    max_retries: int = DEFAULT_HIRA_MAX_RETRIES,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
+) -> list[dict]:
+    return fetch_hira_pharmacies_by_name(
+        api_key,
+        name,
+        page_size=page_size,
+        max_retries=max_retries,
+        timeout=timeout,
     )
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        return _parse_hira_items(resp.read().decode("utf-8"))
 
 
 def _search_terms(name: str) -> list[str]:
@@ -221,7 +211,10 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true", help="Patch strong matches into Supabase")
     parser.add_argument("--limit", type=int, default=None, help="Limit pharmacies audited")
-    parser.add_argument("--delay", type=float, default=0.2, help="Delay between HIRA requests")
+    parser.add_argument("--delay", type=float, default=DEFAULT_HIRA_DELAY_SECONDS, help="Delay between HIRA requests")
+    parser.add_argument("--max-workers", type=int, default=DEFAULT_HIRA_MAX_WORKERS, help="Concurrent HIRA workers (default: 1 sequential)")
+    parser.add_argument("--max-retries", type=int, default=DEFAULT_HIRA_MAX_RETRIES, help="Max HIRA request attempts per page/query")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_HIRA_TIMEOUT_SECONDS, help="Per-request HIRA timeout in seconds")
     parser.add_argument(
         "--mode",
         choices=("all-hira", "name-search"),
@@ -242,7 +235,14 @@ def main() -> int:
 
     print(f"Auditing active pharmacies without ykiho: {len(pharmacies)}", flush=True)
     if args.mode == "all-hira":
-        hira_items = fetch_all_hira_pharmacies(api_key, page_size=1000, delay=args.delay, max_workers=4)
+        hira_items = fetch_all_hira_pharmacies(
+            api_key,
+            page_size=1000,
+            delay=args.delay,
+            max_retries=args.max_retries,
+            max_workers=args.max_workers,
+            timeout=args.timeout,
+        )
         hira_by_ykiho = {item["ykiho"]: item for item in hira_items if item.get("ykiho")}
         matched_rows, unmatched_rows = match_localdata_to_hira(pharmacies, hira_items)
         for row in matched_rows:
@@ -272,7 +272,12 @@ def main() -> int:
             candidates_by_ykiho = {}
             try:
                 for term in _search_terms(pharmacy["name"]):
-                    for candidate in _hira_search(api_key, term):
+                    for candidate in _hira_search(
+                        api_key,
+                        term,
+                        max_retries=args.max_retries,
+                        timeout=args.timeout,
+                    ):
                         if candidate.get("ykiho"):
                             candidates_by_ykiho[candidate["ykiho"]] = candidate
                     if candidates_by_ykiho:

@@ -38,7 +38,13 @@ jobs:
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           STAFF_LOOKUP_LIMIT: ${{ inputs.limit || 5000 }}
           STAFF_LOOKUP_REFRESH_DAYS: ${{ inputs.refresh_days || 1 }}
-          STAFF_LOOKUP_DELAY_SECONDS: "0.2"
+          STAFF_LOOKUP_DELAY_SECONDS: "0.5"
+          STAFF_LOOKUP_TIMEOUT_SECONDS: "60"
+          STAFF_LOOKUP_MAX_RETRIES: "4"
+          STAFF_LOOKUP_COOLDOWN_AFTER: "3"
+          STAFF_LOOKUP_COOLDOWN_SECONDS: "30"
+          STAFF_LOOKUP_CIRCUIT_BREAKER_THRESHOLD: "10"
+          STAFF_LOOKUP_MAX_RUNTIME_SECONDS: "18000"
           STAFF_LOOKUP_FAIL_ON_ERROR: "true"
 
       - name: Upload staff lookup log
