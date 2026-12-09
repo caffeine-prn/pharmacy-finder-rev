@@ -261,3 +261,35 @@ def test_mois_falls_back_to_supabase_cache_when_api_and_zip_fail(monkeypatch):
     assert animals == []
     assert raw_rows == []
     assert any("mois_db_cache_fallback" in n for n in notes)
+
+
+def test_duplicate_hira_ykiho_pages_trigger_integrity_guard(monkeypatch, tmp_path):
+    markers_path = tmp_path / "markers.json"
+    markers_path.write_text('{"keep":"existing"}', encoding="utf-8")
+    monkeypatch.setenv("DRUG_API_KEY", "test-key")
+    monkeypatch.setenv("MARKERS_JSON_PATH", str(markers_path))
+    monkeypatch.setenv("MIN_HIRA_PHARMACIES", "2")
+    monkeypatch.setenv("HIRA_ALLOW_SNAPSHOT_FALLBACK", "false")
+
+    # 2 raw rows, but only 1 unique ykiho (simulates HIRA Oracle paging drift)
+    dup_hira = [
+        {"ykiho": "YK1", "name": "한약사랑약국", "sido": "서울", "sigungu": "강남구", "address": "서울특별시 강남구 테헤란로 1"},
+        {"ykiho": "YK1", "name": "한약사랑약국", "sido": "서울", "sigungu": "강남구", "address": "서울특별시 강남구 테헤란로 1"},
+    ]
+    monkeypatch.setattr(
+        sync_daily,
+        "_load_mois_or_localdata",
+        Mock(return_value=(_sample_localdata(), [], [], ["mois_api"])),
+    )
+    monkeypatch.setattr(sync_daily, "convert_batch", Mock())
+    monkeypatch.setattr(sync_daily, "fetch_all_hira_pharmacies", Mock(return_value=dup_hira))
+    monkeypatch.setattr(sync_daily, "get_client", Mock(return_value=Mock()))
+    upsert = Mock()
+    monkeypatch.setattr(sync_daily, "upsert_pharmacies", upsert)
+    monkeypatch.setattr(sync_daily, "log_sync", Mock())
+
+    exit_code = sync_daily.main()
+
+    assert exit_code == 1
+    assert upsert.call_count == 0
+    assert markers_path.read_text(encoding="utf-8") == '{"keep":"existing"}'

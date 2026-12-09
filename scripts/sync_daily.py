@@ -55,7 +55,7 @@ DEFAULT_HIRA_SNAPSHOT_CSV_PATH = "asset/2.약국정보서비스 2025.6.csv"
 DEFAULT_STAFF_LOOKUP_BASELINE_DATE = "2025-07-01"
 DEFAULT_MIN_HIRA_PHARMACIES = 20000
 DEFAULT_MIN_HIRA_MATCH_RATIO = 0.85
-DEFAULT_MIN_HERBAL_PHARMACIES = 500
+DEFAULT_MIN_HERBAL_PHARMACIES = 650
 
 
 class StageLog:
@@ -457,6 +457,7 @@ def main():
     min_hira_match_ratio = _parse_float_env("MIN_HIRA_MATCH_RATIO", DEFAULT_MIN_HIRA_MATCH_RATIO)
     min_herbal_pharmacies = _parse_int_env("MIN_HERBAL_PHARMACIES", DEFAULT_MIN_HERBAL_PHARMACIES) or DEFAULT_MIN_HERBAL_PHARMACIES
     allow_hira_snapshot_fallback = _parse_bool_env("HIRA_ALLOW_SNAPSHOT_FALLBACK", False)
+    hira_fetch_by_sido = _parse_bool_env("HIRA_FETCH_BY_SIDO", True)
     hira_max_workers = _parse_int_env("HIRA_MAX_WORKERS", DEFAULT_HIRA_MAX_WORKERS) or DEFAULT_HIRA_MAX_WORKERS
     hira_max_retries = _parse_int_env("HIRA_MAX_RETRIES", 2 if allow_hira_snapshot_fallback else DEFAULT_HIRA_MAX_RETRIES) or 2
     hira_delay = _parse_float_env("HIRA_DELAY_SECONDS", DEFAULT_HIRA_DELAY_SECONDS)
@@ -467,21 +468,31 @@ def main():
     stage = stages.start(
         "hira_pharmacy",
         "HIRA 약국 기본목록 수집",
+        by_sido=hira_fetch_by_sido,
         max_workers=hira_max_workers,
         max_retries=hira_max_retries,
         delay_seconds=hira_delay,
         timeout_seconds=hira_timeout,
     )
     try:
-        hira_pharmacies = fetch_all_hira_pharmacies(
+        raw_hira_pharmacies = fetch_all_hira_pharmacies(
             api_key,
             delay=hira_delay,
             max_retries=hira_max_retries,
             max_workers=hira_max_workers,
             timeout=hira_timeout,
+            by_sido=hira_fetch_by_sido,
         )
-        log.info(f"  HIRA pharmacies: {len(hira_pharmacies)}")
-        stages.success(stage, count=len(hira_pharmacies))
+        hira_pharmacies = _dedupe_hira_candidates(raw_hira_pharmacies)
+        log.info(
+            f"  HIRA pharmacies: {len(hira_pharmacies)} unique "
+            f"(raw={len(raw_hira_pharmacies)})"
+        )
+        stages.success(
+            stage,
+            count=len(hira_pharmacies),
+            raw_count=len(raw_hira_pharmacies),
+        )
     except Exception as e:
         log.error(f"  HIRA API failed: {e}")
         hira_pharmacies = []
@@ -673,13 +684,30 @@ def main():
         cross_count=cross_count,
     )
 
-    # Pre-write integrity gate: never overwrite DB or markers.json with degraded data
+    # Pre-write integrity gate: validate UNIQUE ykiho counts (not duplicate collisions)
+    unique_hira_candidates = len({(h.get("ykiho") or "").strip() for h in hira_pharmacies_for_match if h.get("ykiho")})
+    seen_matched_ykihos = set()
+    deduped_herbal_count = 0
+    for p in matched:
+        yk = (p.get("ykiho") or "").strip()
+        if not yk or yk in seen_matched_ykihos:
+            continue
+        seen_matched_ykihos.add(yk)
+        if p.get("is_herbal_pharmacy"):
+            deduped_herbal_count += 1
+    unique_matched_hira = len(seen_matched_ykihos)
+    log.info(
+        f"  Integrity metrics: unique_hira={unique_hira_candidates}, "
+        f"unique_matched={unique_matched_hira}/{len(localdata_pharmacies)}, "
+        f"deduped_herbal={deduped_herbal_count}"
+    )
+
     integrity_stage = stages.start("integrity_guard", "데이터 무결성 가드")
     integrity_failures = _validate_sync_integrity(
         localdata_count=len(localdata_pharmacies),
-        hira_candidate_count=len(hira_pharmacies_for_match),
-        matched_hira_count=len(matched),
-        herbal_count=herbal_count,
+        hira_candidate_count=unique_hira_candidates,
+        matched_hira_count=unique_matched_hira,
+        herbal_count=deduped_herbal_count,
         min_hira_pharmacies=min_hira_pharmacies,
         min_hira_match_ratio=min_hira_match_ratio,
         min_herbal_pharmacies=min_herbal_pharmacies,

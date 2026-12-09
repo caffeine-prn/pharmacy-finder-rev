@@ -96,7 +96,7 @@ jobs:
 
       - name: Commit updated markers and sync log
         id: commit_data
-        if: ${{ always() && inputs.deploy_only != true }}
+        if: ${{ !cancelled() && inputs.deploy_only != true }}
         run: |
           if [ "${{ steps.daily_sync.outputs.exit_code }}" != "0" ]; then
             echo "Daily sync failed (exit_code=${{ steps.daily_sync.outputs.exit_code }}); restoring markers.json and skipping Vercel deploy"

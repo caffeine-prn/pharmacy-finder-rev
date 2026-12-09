@@ -254,3 +254,27 @@ def test_fetch_hira_pharmacies_by_name_retries_urlerror_and_hides_secret(monkeyp
 
     assert req.call_count == 3
     assert "top-secret" not in str(caught.value)
+
+
+def test_fetch_all_hira_pharmacies_by_sido_fetches_each_province_without_duplicates(monkeypatch):
+    urls = []
+
+    def fake_urlopen(req, timeout=None):
+        urls.append(req.full_url)
+        idx = len(urls)
+        xml = (
+            f"<response><header><resultCode>00</resultCode></header><body>"
+            f"<totalCount>1</totalCount><items><item>"
+            f"<ykiho>YK_{idx}</ykiho><yadmNm>약국{idx}</yadmNm>"
+            f"</item></items></body></response>"
+        ).encode("utf-8")
+        return BytesIO(xml)
+
+    monkeypatch.setattr(hira_pharmacy.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(hira_pharmacy.time, "sleep", Mock())
+
+    items = fetch_all_hira_pharmacies("secret-key", delay=0.0, by_sido=True)
+
+    assert len(urls) == len(hira_pharmacy.HIRA_SIDO_CODES)
+    assert all("numOfRows=10000" in u and "sidoCd=" in u for u in urls)
+    assert len(items) == len(hira_pharmacy.HIRA_SIDO_CODES)

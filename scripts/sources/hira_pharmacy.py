@@ -11,6 +11,25 @@ from datetime import date, datetime
 
 OPCLO_BASE_URL = "https://apis.data.go.kr/B551182/yadmOpCloInfoService2/getHospPharmacyOpCloList1"
 PHARMACY_BASE_URL = "https://apis.data.go.kr/B551182/pharmacyInfoService/getParmacyBasisList"
+HIRA_SIDO_CODES = (
+    ("110000", "서울"),
+    ("210000", "부산"),
+    ("220000", "인천"),
+    ("230000", "대구"),
+    ("240000", "광주"),
+    ("250000", "대전"),
+    ("260000", "울산"),
+    ("310000", "경기"),
+    ("320000", "강원"),
+    ("330000", "충북"),
+    ("340000", "충남"),
+    ("350000", "전북"),
+    ("360000", "전남"),
+    ("370000", "경북"),
+    ("380000", "경남"),
+    ("390000", "제주"),
+    ("410000", "세종"),
+)
 
 DEFAULT_HIRA_TIMEOUT_SECONDS = 60.0
 DEFAULT_HIRA_DELAY_SECONDS = 0.5
@@ -234,11 +253,15 @@ def _fetch_hira_page(
     page_size: int,
     max_retries: int,
     timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
+    sido_cd: str | None = None,
 ) -> tuple[list[dict], int]:
     url = f"{base_url}?ServiceKey={encoded_key}&pageNo={page}&numOfRows={page_size}"
+    if sido_cd:
+        url = f"{url}&sidoCd={sido_cd}"
+    label = f"HIRA sido={sido_cd} page {page}" if sido_cd else f"HIRA page {page}"
     xml_text = _fetch_xml_with_retry(
         url,
-        label=f"HIRA page {page}",
+        label=label,
         max_retries=max_retries,
         timeout=timeout,
     )
@@ -276,8 +299,57 @@ def fetch_all_hira_pharmacies(
     max_retries: int = DEFAULT_HIRA_MAX_RETRIES,
     max_workers: int = DEFAULT_HIRA_MAX_WORKERS,
     timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
+    by_sido: bool = False,
 ) -> list[dict]:
     encoded_key = urllib.parse.quote(api_key, safe="")
+    if by_sido:
+        sido_page_size = max(page_size, 10000)
+        deduped: dict[str, dict] = {}
+        expected_total = 0
+        for idx, (sido_cd, sido_name) in enumerate(HIRA_SIDO_CODES, start=1):
+            if idx > 1 and delay:
+                time.sleep(delay)
+            items, total_count = _fetch_hira_page(
+                PHARMACY_BASE_URL,
+                encoded_key,
+                1,
+                sido_page_size,
+                max_retries,
+                timeout=timeout,
+                sido_cd=sido_cd,
+            )
+            expected_total += total_count
+            sido_items = items[:]
+            if len(sido_items) < total_count:
+                total_pages = (total_count + sido_page_size - 1) // sido_page_size
+                for page in range(2, total_pages + 1):
+                    if delay:
+                        time.sleep(delay)
+                    more, _ = _fetch_hira_page(
+                        PHARMACY_BASE_URL,
+                        encoded_key,
+                        page,
+                        sido_page_size,
+                        max_retries,
+                        timeout=timeout,
+                        sido_cd=sido_cd,
+                    )
+                    sido_items.extend(more)
+            for item in sido_items:
+                yk = (item.get("ykiho") or "").strip()
+                if yk:
+                    deduped[yk] = item
+            print(
+                f"  HIRA sido {idx}/{len(HIRA_SIDO_CODES)} {sido_name}({sido_cd}): "
+                f"{len(sido_items)}/{total_count} (unique total={len(deduped)})",
+                flush=True,
+            )
+        print(
+            f"  HIRA by_sido complete: unique={len(deduped)}, sum_total_count={expected_total}",
+            flush=True,
+        )
+        return list(deduped.values())
+
     first_items, total_count = _fetch_hira_page(
         PHARMACY_BASE_URL, encoded_key, 1, page_size, max_retries, timeout=timeout
     )
