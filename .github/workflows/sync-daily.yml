@@ -47,11 +47,12 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           MARKERS_JSON_PATH: frontend/public/markers.json
-          STAFF_XLSX_PATH: asset/12.의료기관별상세정보서비스_10_기타인력정보 2025.6.xlsx
-          STAFF_PERIOD: "2025.6"
+          HIRA_SNAPSHOT_CSV_PATH: asset/2.약국정보서비스 2026.9.csv
+          STAFF_XLSX_PATH: asset/12.의료기관별상세정보서비스_10_기타인력정보 2026.9.csv
+          STAFF_PERIOD: "2026.9"
           STAFF_XLSX_UPSERT_ENABLED: "false"
           STAFF_XLSX_SKIP_API_REFRESHED: "true"
-          STAFF_LOOKUP_BASELINE_DATE: "2025-07-01"
+          STAFF_LOOKUP_BASELINE_DATE: "2026-10-01"
           STAFF_LOOKUP_DELAY_SECONDS: "0.5"
           STAFF_LOOKUP_TIMEOUT_SECONDS: "60"
           STAFF_LOOKUP_MAX_RETRIES: "4"
@@ -61,6 +62,8 @@ jobs:
           HIRA_MAX_RETRIES: "4"
           STAFF_LOOKUP_ENABLED: ${{ inputs.allow_hira_snapshot_fallback == true && 'false' || 'true' }}
           HIRA_ALLOW_SNAPSHOT_FALLBACK: ${{ inputs.allow_hira_snapshot_fallback == true && 'true' || 'false' }}
+          HIRA_SKIP_API_FOR_SNAPSHOT: ${{ inputs.allow_hira_snapshot_fallback == true && 'true' || 'false' }}
+          MOIS_USE_DB_CACHE: ${{ inputs.allow_hira_snapshot_fallback == true && 'true' || 'false' }}
 
       - name: Audit active pharmacies missing HIRA ykiho
         if: ${{ steps.daily_sync.outputs.exit_code == '0' && inputs.deploy_only != true && inputs.allow_hira_snapshot_fallback != true }}

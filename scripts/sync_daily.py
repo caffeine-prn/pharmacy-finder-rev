@@ -50,9 +50,9 @@ from load.cdn_json import generate_markers_json
 
 log = setup_logger()
 
-DEFAULT_STAFF_XLSX_PATH = "asset/12.의료기관별상세정보서비스_10_기타인력정보 2025.6.xlsx"
-DEFAULT_HIRA_SNAPSHOT_CSV_PATH = "asset/2.약국정보서비스 2025.6.csv"
-DEFAULT_STAFF_LOOKUP_BASELINE_DATE = "2025-07-01"
+DEFAULT_STAFF_XLSX_PATH = "asset/12.의료기관별상세정보서비스_10_기타인력정보 2026.9.csv"
+DEFAULT_HIRA_SNAPSHOT_CSV_PATH = "asset/2.약국정보서비스 2026.9.csv"
+DEFAULT_STAFF_LOOKUP_BASELINE_DATE = "2026-10-01"
 DEFAULT_MIN_HIRA_PHARMACIES = 20000
 DEFAULT_MIN_HIRA_MATCH_RATIO = 0.85
 DEFAULT_MIN_HERBAL_PHARMACIES = 650
@@ -298,8 +298,17 @@ def _run_initial_staff_lookup(client, api_key: str, today_date: date, all_pharma
     }
 
 
-def _merge_staff_maps(xlsx_staff: dict[str, dict], db_staff: dict[str, dict]) -> dict[str, dict]:
-    """Merge baseline XLSX staff counts with persisted DB pharmacy_staff (DB wins)."""
+def _merge_staff_maps(
+    xlsx_staff: dict[str, dict],
+    db_staff: dict[str, dict],
+    baseline_date: str = DEFAULT_STAFF_LOOKUP_BASELINE_DATE,
+) -> dict[str, dict]:
+    """Merge latest quarterly staff file with persisted DB pharmacy_staff.
+
+    Quarterly CSV/XLSX is authoritative for pharmacies present in it unless DB has
+    an on-demand HIRA API lookup newer than `baseline_date`; pharmacies missing
+    from the quarterly file (opened afterwards) fall back to DB rows.
+    """
     merged = {
         ykiho: {
             "pharmacist": info.get("pharmacist", 0),
@@ -308,11 +317,16 @@ def _merge_staff_maps(xlsx_staff: dict[str, dict], db_staff: dict[str, dict]) ->
         for ykiho, info in (xlsx_staff or {}).items()
     }
     for ykiho, info in (db_staff or {}).items():
-        merged[ykiho] = {
-            "pharmacist": info.get("pharmacist", 0),
-            "herbal_pharmacist": info.get("herbal_pharmacist", 0),
-            "hira_staff_fetched_at": info.get("hira_staff_fetched_at"),
-        }
+        fetched_at = info.get("hira_staff_fetched_at")
+        is_newer_api = bool(fetched_at and str(fetched_at)[:10] >= baseline_date)
+        if ykiho not in merged or is_newer_api:
+            merged[ykiho] = {
+                "pharmacist": info.get("pharmacist", 0),
+                "herbal_pharmacist": info.get("herbal_pharmacist", 0),
+                "hira_staff_fetched_at": fetched_at,
+            }
+        elif fetched_at:
+            merged[ykiho]["hira_staff_fetched_at"] = fetched_at
     return merged
 
 
@@ -457,6 +471,7 @@ def main():
     min_hira_match_ratio = _parse_float_env("MIN_HIRA_MATCH_RATIO", DEFAULT_MIN_HIRA_MATCH_RATIO)
     min_herbal_pharmacies = _parse_int_env("MIN_HERBAL_PHARMACIES", DEFAULT_MIN_HERBAL_PHARMACIES) or DEFAULT_MIN_HERBAL_PHARMACIES
     allow_hira_snapshot_fallback = _parse_bool_env("HIRA_ALLOW_SNAPSHOT_FALLBACK", False)
+    skip_hira_api_for_snapshot = allow_hira_snapshot_fallback and _parse_bool_env("HIRA_SKIP_API_FOR_SNAPSHOT", False)
     hira_fetch_by_sido = _parse_bool_env("HIRA_FETCH_BY_SIDO", True)
     hira_max_workers = _parse_int_env("HIRA_MAX_WORKERS", DEFAULT_HIRA_MAX_WORKERS) or DEFAULT_HIRA_MAX_WORKERS
     hira_max_retries = _parse_int_env("HIRA_MAX_RETRIES", 2 if allow_hira_snapshot_fallback else DEFAULT_HIRA_MAX_RETRIES) or 2
@@ -473,31 +488,37 @@ def main():
         max_retries=hira_max_retries,
         delay_seconds=hira_delay,
         timeout_seconds=hira_timeout,
+        skipped_for_snapshot=skip_hira_api_for_snapshot,
     )
-    try:
-        raw_hira_pharmacies = fetch_all_hira_pharmacies(
-            api_key,
-            delay=hira_delay,
-            max_retries=hira_max_retries,
-            max_workers=hira_max_workers,
-            timeout=hira_timeout,
-            by_sido=hira_fetch_by_sido,
-        )
-        hira_pharmacies = _dedupe_hira_candidates(raw_hira_pharmacies)
-        log.info(
-            f"  HIRA pharmacies: {len(hira_pharmacies)} unique "
-            f"(raw={len(raw_hira_pharmacies)})"
-        )
-        stages.success(
-            stage,
-            count=len(hira_pharmacies),
-            raw_count=len(raw_hira_pharmacies),
-        )
-    except Exception as e:
-        log.error(f"  HIRA API failed: {e}")
+    if skip_hira_api_for_snapshot:
+        log.info("  Skipping HIRA primary API (HIRA_SKIP_API_FOR_SNAPSHOT=true); using quarterly snapshot")
         hira_pharmacies = []
-        errors.append(f"HIRA: {e}")
-        stages.failed(stage, e)
+        stages.success(stage, count=0, skipped_for_snapshot=True)
+    else:
+        try:
+            raw_hira_pharmacies = fetch_all_hira_pharmacies(
+                api_key,
+                delay=hira_delay,
+                max_retries=hira_max_retries,
+                max_workers=hira_max_workers,
+                timeout=hira_timeout,
+                by_sido=hira_fetch_by_sido,
+            )
+            hira_pharmacies = _dedupe_hira_candidates(raw_hira_pharmacies)
+            log.info(
+                f"  HIRA pharmacies: {len(hira_pharmacies)} unique "
+                f"(raw={len(raw_hira_pharmacies)})"
+            )
+            stages.success(
+                stage,
+                count=len(hira_pharmacies),
+                raw_count=len(raw_hira_pharmacies),
+            )
+        except Exception as e:
+            log.error(f"  HIRA API failed: {e}")
+            hira_pharmacies = []
+            errors.append(f"HIRA: {e}")
+            stages.failed(stage, e)
 
     # Guard immediately if HIRA primary list failed and snapshot fallback is not explicitly requested
     if len(hira_pharmacies) < min_hira_pharmacies and not allow_hira_snapshot_fallback:
@@ -652,7 +673,8 @@ def main():
     except Exception as e:
         log.warning(f"  Could not load persisted pharmacy_staff from DB (continuing with XLSX): {e}")
 
-    effective_staff_data = _merge_staff_maps(staff_data, db_staff_data)
+    staff_baseline_date = os.environ.get("STAFF_LOOKUP_BASELINE_DATE", DEFAULT_STAFF_LOOKUP_BASELINE_DATE).strip()
+    effective_staff_data = _merge_staff_maps(staff_data, db_staff_data, baseline_date=staff_baseline_date)
     classify_herbal(all_pharmacies, effective_staff_data)
     _apply_staff_timestamps(all_pharmacies, effective_staff_data)
     herbal_count = sum(1 for p in all_pharmacies if p.get("is_herbal_pharmacy"))

@@ -16,7 +16,6 @@ HIRA_SIDO_CODES = (
     ("210000", "부산"),
     ("220000", "인천"),
     ("230000", "대구"),
-    ("240000", "광주"),
     ("250000", "대전"),
     ("260000", "울산"),
     ("310000", "경기"),
@@ -24,12 +23,35 @@ HIRA_SIDO_CODES = (
     ("330000", "충북"),
     ("340000", "충남"),
     ("350000", "전북"),
-    ("360000", "전남"),
+    ("360000", "전남광주"),
     ("370000", "경북"),
     ("380000", "경남"),
     ("390000", "제주"),
     ("410000", "세종"),
 )
+# Large provinces (>5,000 pharmacies) exceed data.go.kr's 30s gateway timeout when
+# fetched in one sidoCd call; split them by official 2026.9 sgguCd (max <=570/unit).
+HIRA_SPLIT_SGGU_CODES = {
+    "110000": (
+        "110001", "110002", "110003", "110004", "110005",
+        "110006", "110007", "110008", "110009", "110010",
+        "110011", "110012", "110013", "110014", "110015",
+        "110016", "110017", "110018", "110019", "110020",
+        "110021", "110022", "110023", "110024", "110025",
+    ),
+    "310000": (
+        "310001", "310009", "310011", "310100", "310200",
+        "310301", "310302", "310303", "310401", "310402",
+        "310403", "310601", "310602", "310603", "310604",
+        "310701", "310702", "310800", "310900", "311000",
+        "311101", "311102", "311200", "311300", "311400",
+        "311500", "311600", "311700", "311800", "311901",
+        "311902", "311903", "312001", "312002", "312003",
+        "312100", "312200", "312300", "312400", "312501",
+        "312502", "312503", "312504", "312600", "312700",
+        "312800", "312900",
+    ),
+}
 
 DEFAULT_HIRA_TIMEOUT_SECONDS = 60.0
 DEFAULT_HIRA_DELAY_SECONDS = 0.5
@@ -254,11 +276,19 @@ def _fetch_hira_page(
     max_retries: int,
     timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
     sido_cd: str | None = None,
+    sggu_cd: str | None = None,
 ) -> tuple[list[dict], int]:
     url = f"{base_url}?ServiceKey={encoded_key}&pageNo={page}&numOfRows={page_size}"
     if sido_cd:
         url = f"{url}&sidoCd={sido_cd}"
-    label = f"HIRA sido={sido_cd} page {page}" if sido_cd else f"HIRA page {page}"
+    if sggu_cd:
+        url = f"{url}&sgguCd={sggu_cd}"
+    if sggu_cd:
+        label = f"HIRA sggu={sggu_cd} page {page}"
+    elif sido_cd:
+        label = f"HIRA sido={sido_cd} page {page}"
+    else:
+        label = f"HIRA page {page}"
     xml_text = _fetch_xml_with_retry(
         url,
         label=label,
@@ -303,25 +333,35 @@ def fetch_all_hira_pharmacies(
 ) -> list[dict]:
     encoded_key = urllib.parse.quote(api_key, safe="")
     if by_sido:
-        sido_page_size = max(page_size, 10000)
+        region_page_size = max(page_size, 2500)
+        targets: list[tuple[str, str, str | None]] = []
+        for sido_cd, sido_name in HIRA_SIDO_CODES:
+            split_sggus = HIRA_SPLIT_SGGU_CODES.get(sido_cd)
+            if split_sggus:
+                for sggu_cd in split_sggus:
+                    targets.append((sido_cd, f"{sido_name}/{sggu_cd}", sggu_cd))
+            else:
+                targets.append((sido_cd, sido_name, None))
+
         deduped: dict[str, dict] = {}
         expected_total = 0
-        for idx, (sido_cd, sido_name) in enumerate(HIRA_SIDO_CODES, start=1):
+        for idx, (sido_cd, region_label, sggu_cd) in enumerate(targets, start=1):
             if idx > 1 and delay:
                 time.sleep(delay)
             items, total_count = _fetch_hira_page(
                 PHARMACY_BASE_URL,
                 encoded_key,
                 1,
-                sido_page_size,
+                region_page_size,
                 max_retries,
                 timeout=timeout,
                 sido_cd=sido_cd,
+                sggu_cd=sggu_cd,
             )
             expected_total += total_count
-            sido_items = items[:]
-            if len(sido_items) < total_count:
-                total_pages = (total_count + sido_page_size - 1) // sido_page_size
+            region_items = items[:]
+            if len(region_items) < total_count:
+                total_pages = (total_count + region_page_size - 1) // region_page_size
                 for page in range(2, total_pages + 1):
                     if delay:
                         time.sleep(delay)
@@ -329,19 +369,20 @@ def fetch_all_hira_pharmacies(
                         PHARMACY_BASE_URL,
                         encoded_key,
                         page,
-                        sido_page_size,
+                        region_page_size,
                         max_retries,
                         timeout=timeout,
                         sido_cd=sido_cd,
+                        sggu_cd=sggu_cd,
                     )
-                    sido_items.extend(more)
-            for item in sido_items:
+                    region_items.extend(more)
+            for item in region_items:
                 yk = (item.get("ykiho") or "").strip()
                 if yk:
                     deduped[yk] = item
             print(
-                f"  HIRA sido {idx}/{len(HIRA_SIDO_CODES)} {sido_name}({sido_cd}): "
-                f"{len(sido_items)}/{total_count} (unique total={len(deduped)})",
+                f"  HIRA region {idx}/{len(targets)} {region_label}: "
+                f"{len(region_items)}/{total_count} (unique total={len(deduped)})",
                 flush=True,
             )
         print(

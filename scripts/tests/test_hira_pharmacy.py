@@ -275,6 +275,14 @@ def test_fetch_all_hira_pharmacies_by_sido_fetches_each_province_without_duplica
 
     items = fetch_all_hira_pharmacies("secret-key", delay=0.0, by_sido=True)
 
-    assert len(urls) == len(hira_pharmacy.HIRA_SIDO_CODES)
-    assert all("numOfRows=10000" in u and "sidoCd=" in u for u in urls)
-    assert len(items) == len(hira_pharmacy.HIRA_SIDO_CODES)
+    expected_calls = (
+        len(hira_pharmacy.HIRA_SIDO_CODES)
+        - len(hira_pharmacy.HIRA_SPLIT_SGGU_CODES)
+        + sum(len(v) for v in hira_pharmacy.HIRA_SPLIT_SGGU_CODES.values())
+    )
+    assert len(urls) == expected_calls
+    assert all("numOfRows=2500" in u and "sidoCd=" in u for u in urls)
+    assert sum("sgguCd=" in u for u in urls) == sum(
+        len(v) for v in hira_pharmacy.HIRA_SPLIT_SGGU_CODES.values()
+    )
+    assert len(items) == expected_calls

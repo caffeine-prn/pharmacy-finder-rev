@@ -1,3 +1,4 @@
+import csv
 import random
 import time
 import urllib.error
@@ -46,12 +47,32 @@ def _retry_backoff_seconds(attempt: int, *, jitter_ratio: float = 0.25) -> float
 
 
 def parse_staff_xlsx(path: str) -> dict[str, dict]:
-    """Parse HIRA quarterly staff XLSX. Returns {ykiho: {pharmacist: N, herbal_pharmacist: M}}.
+    """Parse HIRA quarterly staff XLSX or CSV. Returns {ykiho: {pharmacist: N, herbal_pharmacist: M}}.
     Filters to 071 (약사) and 072 (한약사) only.
     """
+    result = {}
+    if path.lower().endswith(".csv"):
+        with open(path, encoding="utf-8-sig", newline="") as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            for row in reader:
+                if not row or len(row) < 5:
+                    continue
+                ykiho = str(row[0] or "").strip()
+                code = str(row[2] or "").strip()
+                count = int(row[4] or 0)
+                if not ykiho or code not in ("071", "072"):
+                    continue
+                if ykiho not in result:
+                    result[ykiho] = {"pharmacist": 0, "herbal_pharmacist": 0}
+                if code == "071":
+                    result[ykiho]["pharmacist"] += count
+                elif code == "072":
+                    result[ykiho]["herbal_pharmacist"] += count
+        return result
+
     wb = openpyxl.load_workbook(path, read_only=True)
     ws = wb.active
-    result = {}
     for row in ws.iter_rows(min_row=2, values_only=True):
         if not row or len(row) < 5:
             continue
