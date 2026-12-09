@@ -112,10 +112,10 @@ def fetch_mois_records(
     api_key: str,
     source: str,
     page_size: int = 100,
-    delay: float = 0.2,
+    delay: float = 0.25,
     filters: dict[str, str] | None = None,
-    max_retries: int = 3,
-    max_workers: int = 6,
+    max_retries: int = 6,
+    max_workers: int = 2,
 ) -> tuple[list[dict], list[dict]]:
     """Fetch all rows from a MOIS endpoint.
 
@@ -144,14 +144,26 @@ def fetch_mois_records(
 
         for attempt in range(max_retries):
             try:
+                if delay and page > 1:
+                    time.sleep(delay)
                 resp = requests.get(url, params=params, timeout=120)
+                if resp.status_code == 429:
+                    retry_after = resp.headers.get("Retry-After")
+                    wait = float(retry_after) if retry_after and retry_after.isdigit() else min(60.0, 5.0 * (2 ** attempt))
+                    if attempt == max_retries - 1:
+                        resp.raise_for_status()
+                    print(f"  MOIS {api_source} page {page} got 429, backing off {wait:.1f}s (attempt {attempt + 1}/{max_retries})", flush=True)
+                    time.sleep(wait)
+                    continue
                 resp.raise_for_status()
                 rows, total_count = parse_mois_response(resp.json())
                 return page, rows, total_count
-            except Exception:
+            except Exception as exc:
                 if attempt == max_retries - 1:
                     raise
-                time.sleep((attempt + 1) * 3)
+                wait = min(60.0, 5.0 * (2 ** attempt))
+                print(f"  MOIS {api_source} page {page} attempt {attempt + 1} failed: {exc}, retrying in {wait:.1f}s...", flush=True)
+                time.sleep(wait)
         raise RuntimeError("unreachable MOIS retry state")
 
     first_page, rows, total_count = fetch_page(1)
