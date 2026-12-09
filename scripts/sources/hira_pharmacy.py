@@ -1,3 +1,4 @@
+import csv
 import time
 import urllib.parse
 import urllib.request
@@ -65,7 +66,7 @@ def _fetch_hira_page(
             return parse_hira_xml(xml_text)
         except Exception as e:
             if attempt < max_retries - 1:
-                wait = (attempt + 1) * 5
+                wait = min(60, (2 ** attempt) * 5)
                 print(f"  HIRA page {page} attempt {attempt+1} failed: {e}, retrying in {wait}s...")
                 time.sleep(wait)
             else:
@@ -76,9 +77,9 @@ def _fetch_hira_page(
 def fetch_all_hira_pharmacies(
     api_key: str,
     page_size: int = 1000,
-    delay: float = 0.1,
-    max_retries: int = 3,
-    max_workers: int = 4,
+    delay: float = 0.25,
+    max_retries: int = 5,
+    max_workers: int = 2,
 ) -> list[dict]:
     encoded_key = urllib.parse.quote(api_key, safe="")
     first_items, total_count = _fetch_hira_page(PHARMACY_BASE_URL, encoded_key, 1, page_size, max_retries)
@@ -276,3 +277,29 @@ def opclo_events_as_hira_candidates(events: list[dict]) -> list[dict]:
             "source": "hira_opclo",
         })
     return candidates
+
+
+def load_hira_snapshot_csv(path: str) -> list[dict]:
+    """Load HIRA pharmacy snapshot CSV (e.g. 2.약국정보서비스 2025.6.csv) for recovery fallback."""
+    items = []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        for row in csv.DictReader(f):
+            ykiho = (row.get("암호화요양기호") or "").strip()
+            if not ykiho:
+                continue
+            x_raw = (row.get("좌표(X)") or "").strip()
+            y_raw = (row.get("좌표(Y)") or "").strip()
+            items.append({
+                "ykiho": ykiho,
+                "name": (row.get("요양기관명") or "").strip(),
+                "category": (row.get("종별코드명") or "약국").strip(),
+                "sido": (row.get("시도코드명") or "").strip(),
+                "sigungu": (row.get("시군구코드명") or "").strip(),
+                "address": (row.get("주소") or "").strip(),
+                "phone": (row.get("전화번호") or "").strip(),
+                "open_date": (row.get("개설일자") or "").replace("-", "").strip(),
+                "longitude": float(x_raw) if x_raw else None,
+                "latitude": float(y_raw) if y_raw else None,
+                "source": "hira_snapshot_csv",
+            })
+    return items

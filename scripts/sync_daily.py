@@ -13,6 +13,7 @@ from sources.mois_api import fetch_mois_records
 from sources.hira_pharmacy import (
     fetch_all_hira_pharmacies,
     fetch_hira_opclo_events,
+    load_hira_snapshot_csv,
     opclo_events_as_hira_candidates,
 )
 from sources.nmc_pharmacy import fetch_all_nmc_pharmacies
@@ -31,13 +32,18 @@ from load.supabase_loader import (
     upsert_hira_opclo_raw, fetch_staff_lookup_candidates,
     fetch_staff_lookup_updates, upsert_staff_lookup_result,
     fetch_active_pharmacies_for_markers,
+    fetch_pharmacy_staff_map, fetch_hira_opclo_open_candidates,
 )
 from load.cdn_json import generate_markers_json
 
 log = setup_logger()
 
 DEFAULT_STAFF_XLSX_PATH = "asset/12.의료기관별상세정보서비스_10_기타인력정보 2025.6.xlsx"
+DEFAULT_HIRA_SNAPSHOT_CSV_PATH = "asset/2.약국정보서비스 2025.6.csv"
 DEFAULT_STAFF_LOOKUP_BASELINE_DATE = "2025-07-01"
+DEFAULT_MIN_HIRA_PHARMACIES = 20000
+DEFAULT_MIN_HIRA_MATCH_RATIO = 0.85
+DEFAULT_MIN_HERBAL_PHARMACIES = 500
 
 
 class StageLog:
@@ -253,6 +259,76 @@ def _run_initial_staff_lookup(client, api_key: str, today_date: date, all_pharma
     }
 
 
+def _merge_staff_maps(xlsx_staff: dict[str, dict], db_staff: dict[str, dict]) -> dict[str, dict]:
+    """Merge baseline XLSX staff counts with persisted DB pharmacy_staff (DB wins)."""
+    merged = {
+        ykiho: {
+            "pharmacist": info.get("pharmacist", 0),
+            "herbal_pharmacist": info.get("herbal_pharmacist", 0),
+        }
+        for ykiho, info in (xlsx_staff or {}).items()
+    }
+    for ykiho, info in (db_staff or {}).items():
+        merged[ykiho] = {
+            "pharmacist": info.get("pharmacist", 0),
+            "herbal_pharmacist": info.get("herbal_pharmacist", 0),
+            "hira_staff_fetched_at": info.get("hira_staff_fetched_at"),
+        }
+    return merged
+
+
+def _apply_staff_timestamps(pharmacies: list[dict], staff_map: dict[str, dict]) -> None:
+    for pharmacy in pharmacies:
+        ykiho = pharmacy.get("ykiho")
+        if not ykiho:
+            continue
+        fetched_at = (staff_map.get(ykiho) or {}).get("hira_staff_fetched_at")
+        if fetched_at and not pharmacy.get("hira_staff_fetched_at"):
+            pharmacy["hira_staff_fetched_at"] = fetched_at
+
+
+def _dedupe_hira_candidates(candidates: list[dict]) -> list[dict]:
+    seen = set()
+    result = []
+    for item in candidates:
+        ykiho = (item.get("ykiho") or "").strip()
+        if not ykiho or ykiho in seen:
+            continue
+        seen.add(ykiho)
+        result.append(item)
+    return result
+
+
+def _validate_sync_integrity(
+    *,
+    localdata_count: int,
+    hira_candidate_count: int,
+    matched_hira_count: int,
+    herbal_count: int,
+    min_hira_pharmacies: int,
+    min_hira_match_ratio: float,
+    min_herbal_pharmacies: int,
+) -> list[str]:
+    """Return a list of integrity failures that must block destructive DB/CDN overwrites."""
+    failures = []
+    if hira_candidate_count < min_hira_pharmacies:
+        failures.append(
+            f"HIRA candidate count too low: {hira_candidate_count} < {min_hira_pharmacies}"
+        )
+    if localdata_count > 0:
+        match_ratio = matched_hira_count / localdata_count
+        if match_ratio < min_hira_match_ratio:
+            failures.append(
+                f"HIRA match ratio too low: {matched_hira_count}/{localdata_count} "
+                f"({match_ratio:.1%} < {min_hira_match_ratio:.0%})"
+            )
+    if herbal_count < min_herbal_pharmacies:
+        failures.append(
+            f"Herbal pharmacy count too low: {herbal_count} < {min_herbal_pharmacies}"
+        )
+    return failures
+
+
 def _load_mois_or_localdata(api_key: str):
     raw_rows = []
     source_notes = []
@@ -322,10 +398,22 @@ def main():
     stages.success(stage, count=len(localdata_pharmacies) + len(localdata_animals))
 
     # Step 2: HIRA Pharmacy API
+    min_hira_pharmacies = _parse_int_env("MIN_HIRA_PHARMACIES", DEFAULT_MIN_HIRA_PHARMACIES) or DEFAULT_MIN_HIRA_PHARMACIES
+    min_hira_match_ratio = _parse_float_env("MIN_HIRA_MATCH_RATIO", DEFAULT_MIN_HIRA_MATCH_RATIO)
+    min_herbal_pharmacies = _parse_int_env("MIN_HERBAL_PHARMACIES", DEFAULT_MIN_HERBAL_PHARMACIES) or DEFAULT_MIN_HERBAL_PHARMACIES
+    allow_hira_snapshot_fallback = _parse_bool_env("HIRA_ALLOW_SNAPSHOT_FALLBACK", False)
+    hira_max_workers = _parse_int_env("HIRA_MAX_WORKERS", 2) or 2
+    hira_max_retries = _parse_int_env("HIRA_MAX_RETRIES", 2 if allow_hira_snapshot_fallback else 5) or 2
+    used_hira_snapshot_fallback = False
+
     log.info("Step 2: Fetching HIRA pharmacy API...")
     stage = stages.start("hira_pharmacy", "HIRA 약국 기본목록 수집")
     try:
-        hira_pharmacies = fetch_all_hira_pharmacies(api_key)
+        hira_pharmacies = fetch_all_hira_pharmacies(
+            api_key,
+            max_retries=hira_max_retries,
+            max_workers=hira_max_workers,
+        )
         log.info(f"  HIRA pharmacies: {len(hira_pharmacies)}")
         stages.success(stage, count=len(hira_pharmacies))
     except Exception as e:
@@ -333,6 +421,45 @@ def main():
         hira_pharmacies = []
         errors.append(f"HIRA: {e}")
         stages.failed(stage, e)
+
+    # Guard immediately if HIRA primary list failed and snapshot fallback is not explicitly requested
+    if len(hira_pharmacies) < min_hira_pharmacies and not allow_hira_snapshot_fallback:
+        guard_msg = (
+            f"Sync aborted before DB/markers write: HIRA pharmacy list incomplete "
+            f"({len(hira_pharmacies)} < {min_hira_pharmacies}). Existing DB and markers.json preserved."
+        )
+        log.error(f"  {guard_msg}")
+        errors.append(guard_msg)
+        stage = stages.start("integrity_guard", "데이터 무결성 가드")
+        stages.failed(stage, guard_msg, hira_count=len(hira_pharmacies), min_required=min_hira_pharmacies)
+        try:
+            client = get_client()
+            sync_metadata = {
+                "source_notes": source_notes,
+                "aborted_by_guard": True,
+                "guard_reason": guard_msg,
+                "hira_count": len(hira_pharmacies),
+                "min_hira_pharmacies": min_hira_pharmacies,
+                "github_run_url": _github_run_url(),
+                "github_run_id": os.environ.get("GITHUB_RUN_ID"),
+                "github_run_number": os.environ.get("GITHUB_RUN_NUMBER"),
+                "stage_logs": stages.public_rows(),
+            }
+            log_sync(
+                client,
+                "daily",
+                started_at,
+                "failed",
+                pharmacy_count=0,
+                animal_count=0,
+                staff_count=0,
+                errors=errors,
+                metadata=sync_metadata,
+            )
+        except Exception as log_err:
+            log.error(f"  Failed to record aborted sync_log: {log_err}")
+        log.info(f"=== Sync aborted (failed): {guard_msg} ===")
+        return 1
 
     log.info(f"Step 2b: Fetching HIRA open/close events since {hira_baseline_date.isoformat()}...")
     stage = stages.start("hira_opclo", "HIRA 개폐업 이벤트 수집", baseline_date=hira_baseline_date.isoformat())
@@ -365,6 +492,41 @@ def main():
         hira_pharmacies_for_match = hira_pharmacies
         errors.append(f"HIRA op/clo: {e}")
         stages.failed(stage, e)
+
+    # Connect Supabase early so recovery fallback & persisted pharmacy_staff merge can use DB
+    try:
+        stage = stages.start("supabase_connect", "Supabase 연결")
+        client = get_client()
+        stages.success(stage)
+    except Exception as e:
+        log.error(f"  Supabase connection failed: {e}")
+        errors.append(f"Supabase: {e}")
+        stages.failed(stage, e)
+        return 1
+
+    if len(hira_pharmacies) < min_hira_pharmacies and allow_hira_snapshot_fallback:
+        stage = stages.start("hira_snapshot_fallback", "HIRA 스냅샷 복구 후보 로드")
+        snapshot_csv_path = os.environ.get("HIRA_SNAPSHOT_CSV_PATH", "").strip()
+        if not snapshot_csv_path and os.path.exists(DEFAULT_HIRA_SNAPSHOT_CSV_PATH):
+            snapshot_csv_path = DEFAULT_HIRA_SNAPSHOT_CSV_PATH
+        snapshot_rows = load_hira_snapshot_csv(snapshot_csv_path) if snapshot_csv_path and os.path.exists(snapshot_csv_path) else []
+        db_opclo_candidates = fetch_hira_opclo_open_candidates(client)
+        hira_pharmacies_for_match = _dedupe_hira_candidates(
+            hira_pharmacies + hira_pharmacies_for_match + db_opclo_candidates + snapshot_rows
+        )
+        used_hira_snapshot_fallback = True
+        source_notes.append(f"hira_snapshot_fallback(csv={len(snapshot_rows)},db_opclo={len(db_opclo_candidates)})")
+        log.warning(
+            "  Using HIRA snapshot fallback for recovery: "
+            f"csv={len(snapshot_rows)}, db_opclo={len(db_opclo_candidates)}, "
+            f"merged_candidates={len(hira_pharmacies_for_match)}"
+        )
+        stages.success(
+            stage,
+            count=len(hira_pharmacies_for_match),
+            csv_rows=len(snapshot_rows),
+            db_opclo_rows=len(db_opclo_candidates),
+        )
 
     # Step 3: NMC API
     log.info("Step 3: Fetching 국립중앙의료원 API...")
@@ -400,9 +562,18 @@ def main():
         log.info(f"  Loading staff from {staff_path}")
         staff_data = parse_staff_xlsx(staff_path)
     else:
-        log.info("  Staff file not configured; herbal/cross flags will be empty")
+        log.info("  Staff file not configured; herbal/cross flags will rely on DB pharmacy_staff")
 
-    classify_herbal(all_pharmacies, staff_data)
+    db_staff_data = {}
+    try:
+        db_staff_data = fetch_pharmacy_staff_map(client)
+        log.info(f"  Loaded {len(db_staff_data)} persisted pharmacy_staff ykiho records from DB")
+    except Exception as e:
+        log.warning(f"  Could not load persisted pharmacy_staff from DB (continuing with XLSX): {e}")
+
+    effective_staff_data = _merge_staff_maps(staff_data, db_staff_data)
+    classify_herbal(all_pharmacies, effective_staff_data)
+    _apply_staff_timestamps(all_pharmacies, effective_staff_data)
     herbal_count = sum(1 for p in all_pharmacies if p.get("is_herbal_pharmacy"))
     cross_count = sum(1 for p in all_pharmacies if p.get("is_cross_employed"))
     log.info(f"  Herbal: {herbal_count}, Cross-employed: {cross_count}")
@@ -432,15 +603,68 @@ def main():
         cross_count=cross_count,
     )
 
+    # Pre-write integrity gate: never overwrite DB or markers.json with degraded data
+    integrity_stage = stages.start("integrity_guard", "데이터 무결성 가드")
+    integrity_failures = _validate_sync_integrity(
+        localdata_count=len(localdata_pharmacies),
+        hira_candidate_count=len(hira_pharmacies_for_match),
+        matched_hira_count=len(matched),
+        herbal_count=herbal_count,
+        min_hira_pharmacies=min_hira_pharmacies,
+        min_hira_match_ratio=min_hira_match_ratio,
+        min_herbal_pharmacies=min_herbal_pharmacies,
+    )
+    if integrity_failures:
+        guard_msg = "Sync aborted by integrity guard: " + "; ".join(integrity_failures)
+        log.error(f"  {guard_msg}")
+        errors.append(guard_msg)
+        stages.failed(
+            integrity_stage,
+            guard_msg,
+            matched_hira=len(matched),
+            localdata_count=len(localdata_pharmacies),
+            herbal_count=herbal_count,
+        )
+        sync_metadata = {
+            "source_notes": source_notes,
+            "aborted_by_guard": True,
+            "guard_failures": integrity_failures,
+            "matched_hira": len(matched),
+            "unmatched_hira": len(unmatched),
+            "herbal_count": herbal_count,
+            "github_run_url": _github_run_url(),
+            "github_run_id": os.environ.get("GITHUB_RUN_ID"),
+            "github_run_number": os.environ.get("GITHUB_RUN_NUMBER"),
+            "stage_logs": stages.public_rows(),
+        }
+        try:
+            log_sync(
+                client,
+                "daily",
+                started_at,
+                "failed",
+                pharmacy_count=0,
+                animal_count=animal_count,
+                staff_count=0,
+                errors=errors,
+                metadata=sync_metadata,
+            )
+        except Exception as log_err:
+            log.error(f"  Failed to record integrity-guard sync_log: {log_err}")
+        log.info(f"=== Sync aborted (failed): {guard_msg} ===")
+        return 1
+    stages.success(
+        integrity_stage,
+        matched_hira=len(matched),
+        herbal_count=herbal_count,
+        cross_count=cross_count,
+    )
+
     # Step 5: Detect changes + Upsert to Supabase
     log.info("Step 5: Upserting to Supabase...")
     change_stats = {"new_count": 0, "closed_count": 0, "changed_count": 0}
     staff_lookup_stats = {"candidates": 0, "looked_up": 0, "rows": 0, "errors": 0}
     try:
-        stage = stages.start("supabase_connect", "Supabase 연결")
-        client = get_client()
-        stages.success(stage)
-
         if mois_raw_rows:
             stage = stages.start("upsert_mois_raw", "행안부 원천행 저장")
             log.info("  Upserting MOIS raw source rows...")
@@ -538,7 +762,13 @@ def main():
         stage = stages.start("update_freshness", "데이터 소스 신선도 기록")
         update_freshness(client, "mois_pharmacy_api", today, len(localdata_pharmacies),
                          notes="; ".join(source_notes))
-        update_freshness(client, "hira_pharmacy", today, len(hira_pharmacies))
+        update_freshness(
+            client,
+            "hira_pharmacy",
+            today,
+            len(hira_pharmacies_for_match) if used_hira_snapshot_fallback else len(hira_pharmacies),
+            notes="snapshot_fallback" if used_hira_snapshot_fallback else "",
+        )
         update_freshness(
             client,
             "hira_opclo",
@@ -581,14 +811,17 @@ def main():
         if "stage" in locals() and stage.get("status") == "running":
             stages.failed(stage, e)
 
-    # Step 6: CDN JSON
-    log.info("Step 6: Generating markers.json...")
-    stage = stages.start("generate_markers", "배포용 markers.json 생성")
-    output_path = os.environ.get("MARKERS_JSON_PATH", "/tmp/markers.json")
-    marker_pharmacies = fetch_active_pharmacies_for_markers(client) if client else all_pharmacies
-    generate_markers_json(marker_pharmacies, output_path)
-    log.info(f"  Written to {output_path}")
-    stages.success(stage, count=len(marker_pharmacies), output_path=output_path)
+    # Step 6: CDN JSON (only regenerate when DB sync succeeded)
+    if status != "failed":
+        log.info("Step 6: Generating markers.json...")
+        stage = stages.start("generate_markers", "배포용 markers.json 생성")
+        output_path = os.environ.get("MARKERS_JSON_PATH", "/tmp/markers.json")
+        marker_pharmacies = fetch_active_pharmacies_for_markers(client) if client else all_pharmacies
+        generate_markers_json(marker_pharmacies, output_path)
+        log.info(f"  Written to {output_path}")
+        stages.success(stage, count=len(marker_pharmacies), output_path=output_path)
+    else:
+        log.warning("Step 6 skipped: sync failed; preserving existing markers.json")
 
     if client:
         sync_metadata["stage_logs"] = stages.public_rows()

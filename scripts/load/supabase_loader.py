@@ -454,6 +454,115 @@ def fetch_staff_lookup_updates(client) -> dict[str, dict]:
     return updates
 
 
+def fetch_pharmacy_staff_map(client) -> dict[str, dict]:
+    """Load persisted staff counts from pharmacy_staff (+ fetched_at from hira_staff_lookup_raw).
+
+    Returns {ykiho: {pharmacist: int, herbal_pharmacist: int, hira_staff_fetched_at?: str}}.
+    """
+    staff_map: dict[str, dict] = {}
+    offset = 0
+    while True:
+        resp = (
+            client.table("pharmacy_staff")
+            .select("ykiho,staff_type_code,staff_count,data_period,updated_at")
+            .order("ykiho")
+            .order("staff_type_code")
+            .range(offset, offset + 999)
+            .execute()
+        )
+        rows = resp.data or []
+        for row in rows:
+            ykiho = row.get("ykiho")
+            if not ykiho:
+                continue
+            entry = staff_map.setdefault(
+                ykiho,
+                {"pharmacist": 0, "herbal_pharmacist": 0, "hira_staff_fetched_at": None},
+            )
+            code = str(row.get("staff_type_code") or "").strip()
+            count = int(row.get("staff_count") or 0)
+            if code == "071":
+                entry["pharmacist"] = count
+            elif code == "072":
+                entry["herbal_pharmacist"] = count
+            if row.get("data_period") == "on_demand" and row.get("updated_at"):
+                prev = entry.get("hira_staff_fetched_at")
+                if not prev or str(row["updated_at"]) > str(prev):
+                    entry["hira_staff_fetched_at"] = row["updated_at"]
+        if len(rows) < 1000:
+            break
+        offset += 1000
+
+    # Enrich hira_staff_fetched_at from hira_staff_lookup_raw when accessible
+    try:
+        offset = 0
+        while True:
+            resp = (
+                client.table("hira_staff_lookup_raw")
+                .select("ykiho,fetched_at")
+                .order("ykiho")
+                .order("staff_type_code")
+                .range(offset, offset + 999)
+                .execute()
+            )
+            rows = resp.data or []
+            for row in rows:
+                ykiho = row.get("ykiho")
+                fetched_at = row.get("fetched_at")
+                if not ykiho or not fetched_at:
+                    continue
+                entry = staff_map.setdefault(
+                    ykiho,
+                    {"pharmacist": 0, "herbal_pharmacist": 0, "hira_staff_fetched_at": None},
+                )
+                prev = entry.get("hira_staff_fetched_at")
+                if not prev or str(fetched_at) > str(prev):
+                    entry["hira_staff_fetched_at"] = fetched_at
+            if len(rows) < 1000:
+                break
+            offset += 1000
+    except Exception:
+        pass
+
+    return staff_map
+
+
+def fetch_hira_opclo_open_candidates(client) -> list[dict]:
+    """Load persisted HIRA opening events from hira_opclo_raw as matcher candidates."""
+    candidates = []
+    offset = 0
+    while True:
+        resp = (
+            client.table("hira_opclo_raw")
+            .select("ykiho,name,category,sido,address,phone,event_type,event_date")
+            .eq("event_type", "개업")
+            .range(offset, offset + 999)
+            .execute()
+        )
+        rows = resp.data or []
+        for row in rows:
+            ykiho = (row.get("ykiho") or "").strip()
+            if not ykiho:
+                continue
+            candidates.append({
+                "ykiho": ykiho,
+                "name": (row.get("name") or "").strip(),
+                "category": (row.get("category") or "약국").strip(),
+                "sido": (row.get("sido") or "").strip(),
+                "sigungu": "",
+                "address": (row.get("address") or "").strip(),
+                "phone": (row.get("phone") or "").strip(),
+                "open_date": (row.get("event_date") or "").replace("-", "").strip(),
+                "longitude": None,
+                "latitude": None,
+                "source": "hira_opclo_raw",
+            })
+        if len(rows) < 1000:
+            break
+        offset += 1000
+    return candidates
+
+
 def upsert_staff_lookup_result(
     client,
     pharmacy: dict,
