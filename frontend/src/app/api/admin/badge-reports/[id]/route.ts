@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createServiceSupabase } from "@/lib/supabase/server";
+import { d1First, d1Run } from "@/lib/d1";
 import { sanitizeText } from "@/lib/badges";
 import { requireAdmin, writeAdminAudit } from "@/lib/adminAuth";
 
@@ -24,26 +24,24 @@ export async function PATCH(
     return NextResponse.json({ error: "지원하지 않는 검토 상태입니다." }, { status: 400 });
   }
 
-  const supabase = createServiceSupabase();
-  const now = new Date().toISOString();
-  const { data, error } = await supabase
-    .from("pharmacy_badge_reports")
-    .update({
-      report_status: status,
-      admin_note: sanitizeText(body?.admin_note, 1000) || null,
-      reviewed_by: auth.context.email,
-      reviewed_at: now,
-      updated_at: now,
-    })
-    .eq("id", params.id)
-    .select("*")
-    .single();
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  try {
+    const now = new Date().toISOString();
+    const adminNote = sanitizeText(body?.admin_note, 1000) || null;
+    await d1Run(
+      `UPDATE pharmacy_badge_reports
+       SET report_status = ?, admin_note = ?, reviewed_by = ?, reviewed_at = ?, updated_at = ?
+       WHERE id = ?`,
+      [status, adminNote, auth.context.email, now, now, params.id]
+    );
+    const data = await d1First("SELECT * FROM pharmacy_badge_reports WHERE id = ?", [params.id]);
+    await writeAdminAudit(auth.context, "badge_report_status_update", "pharmacy_badge_report", params.id, {
+      status,
+    });
+    return NextResponse.json({ report: data });
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Database update failed" },
+      { status: 500 }
+    );
   }
-  await writeAdminAudit(auth.context, "badge_report_status_update", "pharmacy_badge_report", params.id, {
-    status,
-  });
-  return NextResponse.json({ report: data });
 }

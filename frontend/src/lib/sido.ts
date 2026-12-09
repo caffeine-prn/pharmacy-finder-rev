@@ -78,3 +78,28 @@ export function applySidoFilter<T extends FilterableQuery<T>>(
   }
   return query.eq("sido", sido);
 }
+
+/**
+ * Build a parameterized SQLite/D1 WHERE clause for sido filtering.
+ */
+export function buildSidoSqlClause(sido: string): { clause: string; params: string[] } | null {
+  if (!sido) return null;
+  if (sido === "광주") {
+    const placeholders = GWANGJU_SIGUNGU.map(() => "?").join(", ");
+    return {
+      clause: `(sido IN (?, ?) AND sigungu IN (${placeholders}))`,
+      params: ["광주", MERGED_JEONNAM_GWANGJU_SIDO, ...GWANGJU_SIGUNGU],
+    };
+  }
+  if (sido === "전남") {
+    const placeholders = GWANGJU_SIGUNGU.map(() => "?").join(", ");
+    return {
+      clause: `(sido IN (?, ?) AND (sigungu IS NULL OR sigungu NOT IN (${placeholders})))`,
+      params: ["전남", MERGED_JEONNAM_GWANGJU_SIDO, ...GWANGJU_SIGUNGU],
+    };
+  }
+  return {
+    clause: "sido = ?",
+    params: [sido],
+  };
+}

@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
+import { randomUUID } from "crypto";
+import { d1First, d1Query, d1Run } from "@/lib/d1";
 import { requireAdmin, writeAdminAudit } from "@/lib/adminAuth";
-import { createServiceSupabase } from "@/lib/supabase/server";
+
+export const dynamic = "force-dynamic";
 
 const ROLES = new Set(["owner", "reviewer", "viewer"]);
 const STATUSES = new Set(["active", "disabled"]);
@@ -13,17 +16,19 @@ export async function GET(request: NextRequest) {
   const auth = await requireAdmin(request, "owner");
   if ("response" in auth) return auth.response;
 
-  const supabase = createServiceSupabase();
-  const { data, error } = await supabase
-    .from("admin_users")
-    .select("id,user_id,email,role,status,display_name,last_seen_at,created_at,updated_at")
-    .order("created_at", { ascending: false });
-
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  try {
+    const users = await d1Query(
+      `SELECT id, user_id, email, role, status, display_name, last_seen_at, created_at, updated_at
+       FROM admin_users
+       ORDER BY created_at DESC`
+    );
+    return NextResponse.json({ users });
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Database query failed" },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json({ users: data || [] });
 }
 
 export async function POST(request: NextRequest) {
@@ -40,56 +45,38 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "관리자 이메일을 확인해 주세요." }, { status: 400 });
   }
 
-  const supabase = createServiceSupabase();
-  const now = new Date().toISOString();
-  const { data, error } = await supabase
-    .from("admin_users")
-    .upsert(
-      {
-        email,
-        role,
-        status,
-        display_name: displayName,
-        invited_by: auth.context.email,
-        updated_at: now,
-      },
-      { onConflict: "email" }
-    )
-    .select("id,user_id,email,role,status,display_name,last_seen_at,created_at,updated_at")
-    .single();
+  try {
+    const now = new Date().toISOString();
+    const id = randomUUID();
+    await d1Run(
+      `INSERT INTO admin_users
+         (id, email, role, status, display_name, invited_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(email) DO UPDATE SET
+         role = excluded.role,
+         status = excluded.status,
+         display_name = excluded.display_name,
+         invited_by = excluded.invited_by,
+         updated_at = excluded.updated_at`,
+      [id, email, role, status, displayName, auth.context.email, now, now]
+    );
+    const user = await d1First<{ id: string }>(
+      `SELECT id, user_id, email, role, status, display_name, last_seen_at, created_at, updated_at
+       FROM admin_users WHERE email = ?`,
+      [email]
+    );
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
-  }
-
-  let user = data;
-  let inviteWarning: string | null = null;
-  if (!data.user_id && status === "active") {
-    const redirectTo = new URL("/admin/auth/callback", request.nextUrl.origin);
-    redirectTo.searchParams.set("next", "/admin/users");
-    const { data: inviteData, error: inviteError } = await supabase.auth.admin.inviteUserByEmail(email, {
-      redirectTo: redirectTo.toString(),
+    await writeAdminAudit(auth.context, "admin_user_upsert", "admin_user", user?.id || id, {
+      email,
+      role,
+      status,
     });
 
-    if (inviteData?.user?.id) {
-      const { data: linkedUser } = await supabase
-        .from("admin_users")
-        .update({ user_id: inviteData.user.id, updated_at: now })
-        .eq("id", data.id)
-        .select("id,user_id,email,role,status,display_name,last_seen_at,created_at,updated_at")
-        .single();
-      user = linkedUser || data;
-    } else if (inviteError && !inviteError.message.toLowerCase().includes("already")) {
-      inviteWarning = inviteError.message;
-    }
+    return NextResponse.json({ user, inviteWarning: null });
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Database update failed" },
+      { status: 500 }
+    );
   }
-
-  await writeAdminAudit(auth.context, "admin_user_upsert", "admin_user", data.id, {
-    email,
-    role,
-    status,
-    invite_warning: inviteWarning,
-  });
-
-  return NextResponse.json({ user, inviteWarning });
 }

@@ -13,14 +13,12 @@ export function DataFreshnessFooter() {
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
-    import("@/lib/supabase/client").then(({ supabase }) => {
-      supabase
-        .from("data_freshness")
-        .select("*")
-        .then(({ data }) => {
-          if (data) setFreshness(data as DataFreshness[]);
-        });
-    });
+    fetch("/api/sync-status", { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data?.freshness) setFreshness(data.freshness as DataFreshness[]);
+      })
+      .catch(() => {});
   }, []);
 
   // Get summary text

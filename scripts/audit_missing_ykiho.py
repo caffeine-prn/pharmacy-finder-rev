@@ -21,6 +21,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from load.cdn_json import generate_markers_json
+from load.d1_client import D1Client, _normalize_bool_fields, _sql_lit, is_d1_enabled
+from load.r2_storage import r2_configured, upload_public_json
 from sources.hira_pharmacy import (
     DEFAULT_HIRA_DELAY_SECONDS,
     DEFAULT_HIRA_MAX_RETRIES,
@@ -165,6 +167,18 @@ def _patch_payload(local: dict, matched: dict) -> dict:
 
 
 def _active_missing_ykiho(limit: int | None) -> list[dict]:
+    if is_d1_enabled():
+        client = D1Client()
+        rows = client.query(
+            "SELECT id, name, ykiho, has_ykiho, sido, sigungu, address, road_address, phone, "
+            "open_date, mois_license_date, mois_closed_date, business_status, "
+            "business_status_code, longitude, latitude "
+            "FROM pharmacies "
+            "WHERE has_ykiho = 0 AND business_status_code = '01' AND mois_closed_date IS NULL "
+            "ORDER BY (mois_license_date IS NULL) ASC, mois_license_date DESC, name ASC"
+        )
+        rows = [_normalize_bool_fields(r) for r in rows]
+        return rows[:limit] if limit else rows
     rows = _db_fetch_all(
         "pharmacies",
         {
@@ -183,6 +197,18 @@ def _active_missing_ykiho(limit: int | None) -> list[dict]:
 
 
 def _existing_ykihos(ykihos: set[str]) -> dict[str, dict]:
+    if is_d1_enabled():
+        client = D1Client()
+        existing = {}
+        sorted_yk = sorted(ykihos)
+        for i in range(0, len(sorted_yk), 50):
+            batch = sorted_yk[i:i + 50]
+            placeholders = ", ".join("?" for _ in batch)
+            rows = client.query(f"SELECT id, name, ykiho FROM pharmacies WHERE ykiho IN ({placeholders})", batch)
+            for r in rows:
+                if r.get("ykiho"):
+                    existing[r["ykiho"]] = r
+        return existing
     existing = {}
     for ykiho in sorted(ykihos):
         rows, _ = _db_get("pharmacies", {"select": "id,name,ykiho", "ykiho": f"eq.{ykiho}"})
@@ -192,18 +218,32 @@ def _existing_ykihos(ykihos: set[str]) -> dict[str, dict]:
 
 
 def _refresh_markers(output_path: Path) -> int:
-    rows = _db_fetch_all(
-        "pharmacies",
-        {
-            "select": (
-                "id,name,longitude,latitude,is_herbal_pharmacy,is_animal_pharmacy,"
-                "is_cross_employed,has_ykiho,sido,sigungu,phone,mois_license_date,"
-                "hira_open_date,open_date,mois_closed_date,business_status"
-            ),
-            "order": "name.asc",
-        },
-    )
+    if is_d1_enabled():
+        client = D1Client()
+        rows = [
+            _normalize_bool_fields(r)
+            for r in client.query(
+                "SELECT id, name, longitude, latitude, is_herbal_pharmacy, is_animal_pharmacy, "
+                "is_cross_employed, has_ykiho, sido, sigungu, phone, mois_license_date, "
+                "hira_open_date, open_date, mois_closed_date, business_status "
+                "FROM pharmacies ORDER BY name ASC"
+            )
+        ]
+    else:
+        rows = _db_fetch_all(
+            "pharmacies",
+            {
+                "select": (
+                    "id,name,longitude,latitude,is_herbal_pharmacy,is_animal_pharmacy,"
+                    "is_cross_employed,has_ykiho,sido,sigungu,phone,mois_license_date,"
+                    "hira_open_date,open_date,mois_closed_date,business_status"
+                ),
+                "order": "name.asc",
+            },
+        )
     generate_markers_json(rows, str(output_path))
+    if r2_configured():
+        upload_public_json(output_path, "markers.json")
     return len(rows)
 
 
@@ -335,7 +375,15 @@ def main() -> int:
                 print(f"  SKIP conflict {local['name']} -> {match['ykiho']} already used by {conflict.get('name')}", flush=True)
                 continue
             try:
-                patched = _db_patch("pharmacies", {"id": f"eq.{local['id']}"}, _patch_payload(local, match))
+                patch = _patch_payload(local, match)
+                if is_d1_enabled():
+                    patch.pop("location", None)
+                    client = D1Client()
+                    sets = ", ".join(f"{k}={_sql_lit(v)}" for k, v in patch.items())
+                    client.execute(f"UPDATE pharmacies SET {sets} WHERE id={_sql_lit(local['id'])}")
+                    patched = [{"id": local["id"], "ykiho": match["ykiho"]}]
+                else:
+                    patched = _db_patch("pharmacies", {"id": f"eq.{local['id']}"}, patch)
                 applied.extend(patched)
                 print(f"  APPLIED {local['name']} -> {match['ykiho']}", flush=True)
             except Exception as exc:

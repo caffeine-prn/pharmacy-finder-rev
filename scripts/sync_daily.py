@@ -47,6 +47,7 @@ from load.supabase_loader import (
     fetch_mois_cached_records, prune_old_changelog,
 )
 from load.cdn_json import generate_markers_json
+from load.r2_storage import r2_configured, upload_public_json
 
 log = setup_logger()
 
@@ -958,6 +959,9 @@ def main():
         marker_pharmacies = fetch_active_pharmacies_for_markers(client) if client else all_pharmacies
         generate_markers_json(marker_pharmacies, output_path)
         log.info(f"  Written to {output_path}")
+        if r2_configured():
+            uploaded_bytes = upload_public_json(output_path, "markers.json")
+            log.info(f"  Uploaded markers.json to Cloudflare R2 ({uploaded_bytes:,} B)")
         stages.success(stage, count=len(marker_pharmacies), output_path=output_path)
     else:
         log.warning("Step 6 skipped: sync failed; preserving existing markers.json")

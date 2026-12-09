@@ -44,8 +44,11 @@ jobs:
           exit 0
         env:
           DRUG_API_KEY: ${{ secrets.DRUG_API_KEY }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_R2_PUBLIC_BUCKET: pharmacy-finder-public
+          CF_R2_BACKUP_BUCKET: pharmacy-finder-backups
           MARKERS_JSON_PATH: frontend/public/markers.json
           HIRA_SNAPSHOT_CSV_PATH: asset/2.약국정보서비스 2026.9.csv
           STAFF_XLSX_PATH: asset/12.의료기관별상세정보서비스_10_기타인력정보 2026.9.csv
@@ -85,13 +88,21 @@ jobs:
           exit 0
         env:
           DRUG_API_KEY: ${{ secrets.DRUG_API_KEY }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_R2_PUBLIC_BUCKET: pharmacy-finder-public
+          CF_R2_BACKUP_BUCKET: pharmacy-finder-backups
 
       - name: Write sync log
         if: ${{ always() && inputs.deploy_only != true }}
-        run: python scripts/load/sync_log.py
+        run: |
+          python scripts/load/sync_log.py
+          python -c "import sys; sys.path.insert(0, 'scripts'); from load.r2_storage import r2_configured, upload_public_json; r2_configured() and upload_public_json('frontend/public/sync-log.json', 'sync-log.json')"
         env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_R2_PUBLIC_BUCKET: pharmacy-finder-public
           SYNC_EXIT_CODE: ${{ steps.daily_sync.outputs.exit_code }}
           SYNC_LOG_RAW_PATH: /tmp/sync-daily.log
           SYNC_LOG_JSON_PATH: frontend/public/sync-log.json

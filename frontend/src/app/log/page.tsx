@@ -12,8 +12,13 @@ import {
   Pulse,
   WarningCircle,
 } from "@phosphor-icons/react";
-import { supabase } from "@/lib/supabase/client";
 import { formatKstDateTime } from "@/lib/datetime";
+
+function cleanPublicUrl(raw: string | undefined, fallback: string) {
+  if (!raw) return fallback;
+  const cleaned = raw.trim().replace(/^['"]|['"]$/g, "").replace(/\\n/g, "").trim();
+  return cleaned || fallback;
+}
 
 type SyncStatus = "success" | "failed" | "partial" | "manual_note" | string;
 
@@ -127,9 +132,12 @@ export default function LogPage() {
 
     async function load() {
       try {
-        const [logResponse, markersResponse] = await Promise.all([
-          fetch("/sync-log.json", { cache: "no-store" }),
-          fetch("/markers.json", { cache: "no-store" }),
+        const syncLogUrl = cleanPublicUrl(process.env.NEXT_PUBLIC_SYNC_LOG_URL, "/sync-log.json");
+        const markersUrl = cleanPublicUrl(process.env.NEXT_PUBLIC_MARKERS_JSON_URL, "/markers.json");
+        const [logResponse, markersResponse, statusResponse] = await Promise.all([
+          fetch(syncLogUrl, { cache: "no-store" }),
+          fetch(markersUrl, { cache: "no-store" }),
+          fetch("/api/sync-status", { cache: "no-store" }),
         ]);
 
         if (!logResponse.ok) {
@@ -139,29 +147,17 @@ export default function LogPage() {
           throw new Error(`markers.json ${markersResponse.status}`);
         }
 
-        const [logData, markerData] = await Promise.all([
+        const [logData, markerData, statusData] = await Promise.all([
           logResponse.json(),
           markersResponse.json(),
-        ]);
-        const [dbLogResult, freshnessResult] = await Promise.all([
-          supabase
-            .from("sync_log")
-            .select(
-              "id,sync_type,started_at,completed_at,status,pharmacy_count,animal_count,staff_count,errors,metadata,new_pharmacies,closed_pharmacies,changed_pharmacies"
-            )
-            .order("started_at", { ascending: false })
-            .limit(20),
-          supabase
-            .from("data_freshness")
-            .select("source,last_sync,data_date,record_count,notes")
-            .order("last_sync", { ascending: false }),
+          statusResponse.ok ? statusResponse.json() : { syncLogs: [], freshness: [] },
         ]);
 
         if (!cancelled) {
           setSyncLog(logData as SyncLog);
           setMarkers(buildMarkersSummary(markerData));
-          setDbEvents((dbLogResult.data ?? []) as DbSyncEvent[]);
-          setFreshness((freshnessResult.data ?? []) as FreshnessRow[]);
+          setDbEvents((statusData.syncLogs ?? []) as DbSyncEvent[]);
+          setFreshness((statusData.freshness ?? []) as FreshnessRow[]);
         }
       } catch (error) {
         if (!cancelled) {

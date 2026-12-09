@@ -4,7 +4,6 @@
 import { useEffect, useState, useMemo } from "react";
 import dynamic from "next/dynamic";
 import { usePharmacyStore } from "@/lib/store";
-import { supabase } from "@/lib/supabase/client";
 import type { MarkersJSON, MarkerData } from "@/lib/types";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { distanceKm } from "@/lib/geo";
@@ -57,17 +56,13 @@ export function PharmacyMap() {
   }, [setMarkers]);
 
   useEffect(() => {
-    supabase
-      .from("pharmacy_badge_assertions")
-      .select("pharmacy_id")
-      .eq("badge_type", "unregistered_herbal_staff")
-      .eq("assertion_status", "published")
-      .then(({ data, error: badgeError }) => {
-        if (badgeError) {
-          console.warn("Failed to load community herbal reports:", badgeError);
-          return;
-        }
-        setReportedHerbalIds(new Set((data || []).map((row) => row.pharmacy_id as string)));
+    fetch("/api/badge-assertions")
+      .then((res) => (res.ok ? res.json() : { pharmacyIds: [] }))
+      .then((data: { pharmacyIds?: string[] }) => {
+        setReportedHerbalIds(new Set(data.pharmacyIds || []));
+      })
+      .catch((badgeError) => {
+        console.warn("Failed to load community herbal reports:", badgeError);
       });
   }, []);
 

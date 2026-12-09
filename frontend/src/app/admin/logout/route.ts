@@ -1,9 +1,14 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createAuthServerSupabase } from "@/lib/supabase/server";
+import { ADMIN_SESSION_COOKIE } from "@/lib/adminAuth";
 
 export async function GET(request: NextRequest) {
-  const origin = new URL(request.url).origin;
-  const supabase = createAuthServerSupabase();
-  await supabase.auth.signOut();
-  return NextResponse.redirect(new URL("/admin/login", origin));
+  const response = NextResponse.redirect(new URL("/admin/login", request.nextUrl.origin));
+  response.cookies.set(ADMIN_SESSION_COOKIE, "", {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/",
+    maxAge: 0,
+  });
+  return response;
 }

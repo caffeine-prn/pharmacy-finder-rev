@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createServiceSupabase } from "@/lib/supabase/server";
+import { d1First, d1Query, d1Run, parseJsonColumn } from "@/lib/d1";
 
 export const maxDuration = 60;
 
@@ -278,45 +278,58 @@ function publicRows(rows: HiraStaffRow[]) {
   return rows.map(({ raw: _raw, ...row }) => row);
 }
 
-async function fetchPharmacy(supabase: ReturnType<typeof createServiceSupabase>, id: string) {
-  const { data: pharmacy, error: pharmacyError } = await supabase
-    .from("pharmacies")
-    .select("id,name,ykiho,hira_staff_fetched_at,hira_staff_total_count")
-    .eq("id", id)
-    .maybeSingle();
-
-  if (pharmacyError || !pharmacy) {
-    return { pharmacy: null, error: pharmacyError };
-  }
-
-  return { pharmacy, error: null };
+interface PharmacyStaffMeta {
+  id: string;
+  name: string;
+  ykiho: string | null;
+  hira_staff_fetched_at: string | null;
+  hira_staff_total_count: number | null;
 }
 
-async function fetchCachedRows(
-  supabase: ReturnType<typeof createServiceSupabase>,
-  ykiho: string
-) {
-  const { data, error } = await supabase
-    .from("hira_staff_lookup_raw")
-    .select("ykiho,pharmacy_name,staff_type_code,staff_type_name,staff_count,raw,fetched_at")
-    .eq("ykiho", ykiho)
-    .order("staff_type_code", { ascending: true });
+async function fetchPharmacy(id: string) {
+  try {
+    const pharmacy = await d1First<PharmacyStaffMeta>(
+      `SELECT id, name, ykiho, hira_staff_fetched_at, hira_staff_total_count
+       FROM pharmacies
+       WHERE id = ?`,
+      [id]
+    );
+    return { pharmacy, error: null as Error | null };
+  } catch (err) {
+    return { pharmacy: null, error: err instanceof Error ? err : new Error(String(err)) };
+  }
+}
 
-  if (error) throw error;
+async function fetchCachedRows(ykiho: string) {
+  const data = await d1Query<{
+    ykiho: string;
+    pharmacy_name: string;
+    staff_type_code: string;
+    staff_type_name: string;
+    staff_count: number;
+    raw: unknown;
+    fetched_at: string | null;
+  }>(
+    `SELECT ykiho, pharmacy_name, staff_type_code, staff_type_name, staff_count, raw, fetched_at
+     FROM hira_staff_lookup_raw
+     WHERE ykiho = ?
+     ORDER BY staff_type_code ASC`,
+    [ykiho]
+  );
 
-  const rows = (data || []).map((row) => ({
+  const rows = data.map((row) => ({
     ykiho: row.ykiho,
     pharmacy_name: row.pharmacy_name,
     staff_type_code: row.staff_type_code,
     staff_type_name: row.staff_type_name,
-    staff_count: row.staff_count,
-    raw: row.raw || {},
+    staff_count: Number(row.staff_count ?? 0),
+    raw: parseJsonColumn<Record<string, string>>(row.raw, {}),
   })) as HiraStaffRow[];
 
   const fetchedAt =
-    (data || [])
+    data
       .map((row) => row.fetched_at)
-      .filter(Boolean)
+      .filter((v): v is string => Boolean(v))
       .sort()
       .at(-1) || null;
 
@@ -352,11 +365,10 @@ function lookupPayload(args: {
 }
 
 export async function GET(
-  request: NextRequest,
+  _request: NextRequest,
   { params }: { params: { id: string } }
 ) {
-  const supabase = createServiceSupabase();
-  const { pharmacy, error: pharmacyError } = await fetchPharmacy(supabase, params.id);
+  const { pharmacy, error: pharmacyError } = await fetchPharmacy(params.id);
 
   if (pharmacyError) {
     return NextResponse.json({ error: pharmacyError.message }, { status: 500 });
@@ -373,7 +385,7 @@ export async function GET(
   }
 
   try {
-    const cached = await fetchCachedRows(supabase, pharmacy.ykiho);
+    const cached = await fetchCachedRows(pharmacy.ykiho);
     const fetchedAt = pharmacy.hira_staff_fetched_at || cached.fetchedAt;
     return NextResponse.json(
       lookupPayload({
@@ -394,7 +406,7 @@ export async function GET(
 }
 
 export async function POST(
-  request: NextRequest,
+  _request: NextRequest,
   { params }: { params: { id: string } }
 ) {
   const apiKey = process.env.DRUG_API_KEY;
@@ -405,8 +417,7 @@ export async function POST(
     );
   }
 
-  const supabase = createServiceSupabase();
-  const { pharmacy, error: pharmacyError } = await fetchPharmacy(supabase, params.id);
+  const { pharmacy, error: pharmacyError } = await fetchPharmacy(params.id);
 
   if (pharmacyError) {
     return NextResponse.json({ error: pharmacyError.message }, { status: 500 });
@@ -424,14 +435,14 @@ export async function POST(
 
   let cachedForCooldown: Awaited<ReturnType<typeof fetchCachedRows>> | null = null;
   if (!pharmacy.hira_staff_fetched_at) {
-    cachedForCooldown = await fetchCachedRows(supabase, pharmacy.ykiho);
+    cachedForCooldown = await fetchCachedRows(pharmacy.ykiho);
   }
   const currentFetchedAt =
     pharmacy.hira_staff_fetched_at || cachedForCooldown?.fetchedAt || null;
   const refresh = getRefreshState(currentFetchedAt);
   if (!refresh.canRefresh) {
     try {
-      const cached = cachedForCooldown || (await fetchCachedRows(supabase, pharmacy.ykiho));
+      const cached = cachedForCooldown || (await fetchCachedRows(pharmacy.ykiho));
       return NextResponse.json(
         lookupPayload({
           pharmacyId: pharmacy.id,
@@ -474,58 +485,78 @@ export async function POST(
   const pharmacistCount = sumStaff(rows, "071", "약사");
   const herbalPharmacistCount = sumStaff(rows, "072", "한약사");
 
-  if (rows.length > 0) {
-    const rawRows = rows.map((row) => ({
-      ykiho: row.ykiho,
-      staff_type_code: row.staff_type_code,
-      staff_type_name: row.staff_type_name,
-      staff_count: row.staff_count,
-      pharmacy_name: row.pharmacy_name || pharmacy.name,
-      raw: row.raw,
-      fetched_at: fetchedAt,
-      updated_at: fetchedAt,
-    }));
+  try {
+    for (const row of rows) {
+      await d1Run(
+        `INSERT INTO hira_staff_lookup_raw
+           (ykiho, staff_type_code, staff_type_name, staff_count, pharmacy_name, raw, fetched_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(ykiho, staff_type_code) DO UPDATE SET
+           staff_type_name = excluded.staff_type_name,
+           staff_count = excluded.staff_count,
+           pharmacy_name = excluded.pharmacy_name,
+           raw = excluded.raw,
+           fetched_at = excluded.fetched_at,
+           updated_at = excluded.updated_at`,
+        [
+          row.ykiho,
+          row.staff_type_code,
+          row.staff_type_name,
+          row.staff_count,
+          row.pharmacy_name || pharmacy.name,
+          JSON.stringify(row.raw || {}),
+          fetchedAt,
+          fetchedAt,
+        ]
+      );
 
-    const { error: rawError } = await supabase
-      .from("hira_staff_lookup_raw")
-      .upsert(rawRows, { onConflict: "ykiho,staff_type_code" });
-    if (rawError) {
-      return NextResponse.json({ error: rawError.message }, { status: 500 });
+      await d1Run(
+        `INSERT INTO pharmacy_staff
+           (ykiho, pharmacy_name, staff_type_code, staff_type_name, staff_count, data_period, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'on_demand', ?)
+         ON CONFLICT(ykiho, staff_type_code) DO UPDATE SET
+           pharmacy_name = excluded.pharmacy_name,
+           staff_type_name = excluded.staff_type_name,
+           staff_count = excluded.staff_count,
+           data_period = 'on_demand',
+           updated_at = excluded.updated_at`,
+        [
+          row.ykiho,
+          row.pharmacy_name || pharmacy.name,
+          row.staff_type_code,
+          row.staff_type_name,
+          row.staff_count,
+          fetchedAt,
+        ]
+      );
     }
 
-    const staffRows = rows.map((row) => ({
-      ykiho: row.ykiho,
-      pharmacy_name: row.pharmacy_name || pharmacy.name,
-      staff_type_code: row.staff_type_code,
-      staff_type_name: row.staff_type_name,
-      staff_count: row.staff_count,
-      data_period: "on_demand",
-      updated_at: fetchedAt,
-    }));
-
-    const { error: staffError } = await supabase
-      .from("pharmacy_staff")
-      .upsert(staffRows, { onConflict: "ykiho,staff_type_code" });
-    if (staffError) {
-      return NextResponse.json({ error: staffError.message }, { status: 500 });
-    }
-  }
-
-  const { error: updateError } = await supabase
-    .from("pharmacies")
-    .update({
-      pharmacist_count: pharmacistCount,
-      herbal_pharmacist_count: herbalPharmacistCount,
-      is_herbal_pharmacy: herbalPharmacistCount > 0,
-      is_cross_employed: pharmacistCount > 0 && herbalPharmacistCount > 0,
-      hira_staff_fetched_at: fetchedAt,
-      hira_staff_total_count: parsed.totalCount,
-      updated_at: fetchedAt,
-    })
-    .eq("id", pharmacy.id);
-
-  if (updateError) {
-    return NextResponse.json({ error: updateError.message }, { status: 500 });
+    await d1Run(
+      `UPDATE pharmacies
+       SET pharmacist_count = ?,
+           herbal_pharmacist_count = ?,
+           is_herbal_pharmacy = ?,
+           is_cross_employed = ?,
+           hira_staff_fetched_at = ?,
+           hira_staff_total_count = ?,
+           updated_at = ?
+       WHERE id = ?`,
+      [
+        pharmacistCount,
+        herbalPharmacistCount,
+        herbalPharmacistCount > 0 ? 1 : 0,
+        pharmacistCount > 0 && herbalPharmacistCount > 0 ? 1 : 0,
+        fetchedAt,
+        parsed.totalCount,
+        fetchedAt,
+        pharmacy.id,
+      ]
+    );
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Database update failed" },
+      { status: 500 }
+    );
   }
 
   return NextResponse.json({

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { createServiceSupabase } from "@/lib/supabase/server";
+import { randomUUID } from "crypto";
+import { d1First, d1Run } from "@/lib/d1";
 import { requireAdmin, writeAdminAudit } from "@/lib/adminAuth";
 import {
   isCommunityBadgeType,
@@ -18,42 +19,69 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "약국과 배지 유형을 확인해 주세요." }, { status: 400 });
   }
 
-  const now = new Date().toISOString();
-  const supabase = createServiceSupabase();
-  const payload = {
-    pharmacy_id: pharmacyId,
-    badge_type: badgeType,
-    assertion_status: body?.assertion_status === "hidden" ? "hidden" : "published",
-    confidence: sanitizeText(body?.confidence, 40) || "admin_reviewed",
-    label: sanitizeText(body?.label, 80) || publicBadgeLabel(badgeType),
-    public_note:
+  try {
+    const now = new Date().toISOString();
+    const id = randomUUID();
+    const assertionStatus = body?.assertion_status === "hidden" ? "hidden" : "published";
+    const confidence = sanitizeText(body?.confidence, 40) || "admin_reviewed";
+    const label = sanitizeText(body?.label, 80) || publicBadgeLabel(badgeType);
+    const publicNote =
       sanitizeText(body?.public_note, 500) ||
-      "공식 HIRA 인력정보와 별개로, 현장 제보가 관리자 검토를 거쳐 표시된 항목입니다.",
-    evidence_summary: sanitizeText(body?.evidence_summary, 1000) || null,
-    report_count: Number.isFinite(Number(body?.report_count)) ? Number(body.report_count) : 1,
-    confirmed_at: now,
-    updated_at: now,
-  };
+      "공식 HIRA 인력정보와 별개로, 현장 제보가 관리자 검토를 거쳐 표시된 항목입니다.";
+    const evidenceSummary = sanitizeText(body?.evidence_summary, 1000) || null;
+    const reportCount = Number.isFinite(Number(body?.report_count)) ? Number(body?.report_count) : 1;
 
-  const { data, error } = await supabase
-    .from("pharmacy_badge_assertions")
-    .upsert(payload, { onConflict: "pharmacy_id,badge_type" })
-    .select("*")
-    .single();
+    await d1Run(
+      `INSERT INTO pharmacy_badge_assertions
+         (id, pharmacy_id, badge_type, assertion_status, confidence, label, public_note,
+          evidence_summary, report_count, confirmed_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(pharmacy_id, badge_type) DO UPDATE SET
+         assertion_status = excluded.assertion_status,
+         confidence = excluded.confidence,
+         label = excluded.label,
+         public_note = excluded.public_note,
+         evidence_summary = excluded.evidence_summary,
+         report_count = excluded.report_count,
+         confirmed_at = excluded.confirmed_at,
+         updated_at = excluded.updated_at`,
+      [
+        id,
+        pharmacyId,
+        badgeType,
+        assertionStatus,
+        confidence,
+        label,
+        publicNote,
+        evidenceSummary,
+        reportCount,
+        now,
+        now,
+        now,
+      ]
+    );
 
-  if (error) {
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    const data = await d1First<{ id?: string }>(
+      "SELECT * FROM pharmacy_badge_assertions WHERE pharmacy_id = ? AND badge_type = ?",
+      [pharmacyId, badgeType]
+    );
+
+    await writeAdminAudit(
+      auth.context,
+      "badge_assertion_publish",
+      "pharmacy_badge_assertion",
+      data?.id || `${pharmacyId}:${badgeType}`,
+      {
+        pharmacy_id: pharmacyId,
+        badge_type: badgeType,
+        assertion_status: assertionStatus,
+      }
+    );
+    return NextResponse.json({ assertion: data });
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Database update failed" },
+      { status: 500 }
+    );
   }
-  await writeAdminAudit(
-    auth.context,
-    "badge_assertion_publish",
-    "pharmacy_badge_assertion",
-    data?.id || `${pharmacyId}:${badgeType}`,
-    {
-      pharmacy_id: pharmacyId,
-      badge_type: badgeType,
-      assertion_status: payload.assertion_status,
-    }
-  );
-  return NextResponse.json({ assertion: data });
 }

@@ -1,0 +1,726 @@
+"""Cloudflare D1 HTTP API client and drop-in persistence operations for pharmacy sync."""
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+
+from load.r2_storage import download_mois_raw_snapshot, r2_configured, upload_mois_raw_snapshot
+from utils.redaction import redact_secrets
+
+MAX_SQL_BATCH_BYTES = 75_000
+
+
+def is_d1_enabled() -> bool:
+    return bool(
+        os.environ.get("CF_D1_DATABASE_ID", "").strip()
+        and os.environ.get("CF_API_TOKEN", "").strip()
+        and os.environ.get("CF_ACCOUNT_ID", "").strip()
+    )
+
+
+def _sql_lit(val) -> str:
+    if val is None:
+        return "NULL"
+    if isinstance(val, bool):
+        return "1" if val else "0"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, (dict, list)):
+        text = json.dumps(val, ensure_ascii=False)
+    else:
+        text = str(val)
+    text = text.replace("\x00", "")
+    return "'" + text.replace("'", "''") + "'"
+
+
+class D1Client:
+    """Minimal Cloudflare D1 REST API client."""
+
+    def __init__(
+        self,
+        account_id: str | None = None,
+        api_token: str | None = None,
+        database_id: str | None = None,
+    ):
+        self.account_id = (account_id or os.environ["CF_ACCOUNT_ID"]).strip()
+        self.api_token = (api_token or os.environ["CF_API_TOKEN"]).strip()
+        self.database_id = (database_id or os.environ["CF_D1_DATABASE_ID"]).strip()
+        self.url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}"
+            f"/d1/database/{self.database_id}/query"
+        )
+
+    def execute(self, sql: str, params: list | None = None, max_retries: int = 3) -> dict:
+        payload: dict = {"sql": sql}
+        if params is not None:
+            payload["params"] = params
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers = {
+            "Authorization": f"Bearer {self.api_token}",
+            "Content-Type": "application/json",
+        }
+        last_err: Exception | None = None
+        for attempt in range(max_retries):
+            try:
+                req = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=90) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                if not parsed.get("success"):
+                    errs = "; ".join(str(e.get("message", e)) for e in (parsed.get("errors") or []))
+                    raise RuntimeError(f"Cloudflare D1 error: {errs or parsed}")
+                results = parsed.get("result") or []
+                return results[0] if results else {"results": [], "meta": {}}
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode("utf-8", errors="replace")[:400]
+                last_err = RuntimeError(f"Cloudflare D1 HTTP {e.code}: {raw}")
+                if e.code in (429, 500, 502, 503, 504) and attempt + 1 < max_retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise last_err
+            except Exception as e:
+                last_err = e
+                if attempt + 1 < max_retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise
+        raise last_err or RuntimeError("Cloudflare D1 query failed")
+
+    def query(self, sql: str, params: list | None = None) -> list[dict]:
+        return self.execute(sql, params=params).get("results") or []
+
+    def execute_statements(self, statements: list[str]) -> int:
+        """Send SQL statements in size-bounded batches to D1."""
+        if not statements:
+            return 0
+        buf: list[str] = []
+        buf_bytes = 0
+        executed = 0
+        for stmt in statements:
+            s = stmt.strip()
+            if not s:
+                continue
+            if not s.endswith(";"):
+                s += ";"
+            sb = len(s.encode("utf-8")) + 1
+            if buf and buf_bytes + sb > MAX_SQL_BATCH_BYTES:
+                self.execute("\n".join(buf))
+                executed += len(buf)
+                buf = []
+                buf_bytes = 0
+            buf.append(s)
+            buf_bytes += sb
+        if buf:
+            self.execute("\n".join(buf))
+            executed += len(buf)
+        return executed
+
+
+def _date_yyyymmdd_to_iso(value: str | None):
+    if not value:
+        return None
+    value = str(value).strip()
+    if len(value) == 8 and value.isdigit():
+        return f"{value[:4]}-{value[4:6]}-{value[6:]}"
+    return value
+
+
+def _is_existing_closed(row: dict) -> bool:
+    if row.get("mois_closed_date"):
+        return True
+    if row.get("business_status_code") in ("02", "03"):
+        return True
+    return row.get("business_status") in ("휴업", "폐업")
+
+
+def _normalize_bool_fields(row: dict) -> dict:
+    for key in ("has_ykiho", "is_animal_pharmacy", "is_herbal_pharmacy", "is_cross_employed"):
+        if key in row and row[key] is not None:
+            row[key] = bool(row[key])
+    return row
+
+
+def d1_upsert_pharmacies(client: D1Client, pharmacies: list[dict], batch_size: int = 25) -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for p in pharmacies:
+        rows.append({
+            "id": p["id"],
+            "ykiho": p.get("ykiho"),
+            "name": p["name"],
+            "sido": p.get("sido", ""),
+            "sigungu": p.get("sigungu", ""),
+            "address": p.get("address", ""),
+            "road_address": p.get("road_address", ""),
+            "phone": p.get("phone", ""),
+            "open_date": p.get("open_date"),
+            "mois_license_date": _date_yyyymmdd_to_iso(p.get("mois_license_date") or p.get("open_date")),
+            "mois_closed_date": _date_yyyymmdd_to_iso(p.get("mois_closed_date")),
+            "mois_detail_status_code": p.get("mois_detail_status_code"),
+            "mois_detail_status_name": p.get("mois_detail_status_name"),
+            "mois_data_updated_at": p.get("mois_data_updated_at"),
+            "hira_open_date": _date_yyyymmdd_to_iso(p.get("hira_open_date")),
+            "hira_last_event_type": p.get("hira_last_event_type"),
+            "hira_last_event_date": _date_yyyymmdd_to_iso(p.get("hira_last_event_date")),
+            "longitude": p.get("longitude"),
+            "latitude": p.get("latitude"),
+            "business_status": p.get("business_status", "영업중"),
+            "business_status_code": p.get("business_status_code", "01"),
+            "has_ykiho": bool(p.get("has_ykiho", False)),
+            "is_animal_pharmacy": bool(p.get("is_animal_pharmacy", False)),
+            "is_herbal_pharmacy": bool(p.get("is_herbal_pharmacy", False)),
+            "is_cross_employed": bool(p.get("is_cross_employed", False)),
+            "pharmacist_count": int(p.get("pharmacist_count", 0) or 0),
+            "herbal_pharmacist_count": int(p.get("herbal_pharmacist_count", 0) or 0),
+            "hira_staff_fetched_at": p.get("hira_staff_fetched_at"),
+            "hira_staff_total_count": p.get("hira_staff_total_count"),
+            "hours_mon": p.get("hours_mon"),
+            "hours_tue": p.get("hours_tue"),
+            "hours_wed": p.get("hours_wed"),
+            "hours_thu": p.get("hours_thu"),
+            "hours_fri": p.get("hours_fri"),
+            "hours_sat": p.get("hours_sat"),
+            "hours_sun": p.get("hours_sun"),
+            "hours_hol": p.get("hours_hol"),
+            "localdata_id": p.get("localdata_id", p["id"]),
+            "nmc_id": p.get("nmc_id"),
+            "source": p.get("source", "localdata"),
+            "updated_at": now,
+        })
+
+    existing_rows = client.query(
+        "SELECT id, ykiho, pharmacist_count, herbal_pharmacist_count, "
+        "is_herbal_pharmacy, is_cross_employed, hira_staff_fetched_at, hira_staff_total_count "
+        "FROM pharmacies WHERE ykiho IS NOT NULL"
+    )
+    existing_by_ykiho = {r["ykiho"]: r for r in existing_rows if r.get("ykiho") and r.get("id")}
+
+    for row in rows:
+        existing = existing_by_ykiho.get(row.get("ykiho"))
+        if existing:
+            if row.get("id") != existing.get("id"):
+                row["ykiho"] = None
+                row["has_ykiho"] = False
+                row["hira_open_date"] = None
+                row["hira_last_event_type"] = None
+                row["hira_last_event_date"] = None
+                row["pharmacist_count"] = 0
+                row["herbal_pharmacist_count"] = 0
+                row["is_herbal_pharmacy"] = False
+                row["is_cross_employed"] = False
+                row["hira_staff_fetched_at"] = None
+                row["hira_staff_total_count"] = None
+                continue
+            row["id"] = existing["id"]
+            if existing.get("hira_staff_fetched_at"):
+                row["pharmacist_count"] = int(existing.get("pharmacist_count") or 0)
+                row["herbal_pharmacist_count"] = int(existing.get("herbal_pharmacist_count") or 0)
+                row["is_herbal_pharmacy"] = bool(existing.get("is_herbal_pharmacy"))
+                row["is_cross_employed"] = bool(existing.get("is_cross_employed"))
+                row["hira_staff_fetched_at"] = existing.get("hira_staff_fetched_at")
+                row["hira_staff_total_count"] = existing.get("hira_staff_total_count")
+
+    seen_ykiho = set()
+    for row in rows:
+        yk = row.get("ykiho")
+        if not yk:
+            continue
+        if yk in seen_ykiho:
+            row["ykiho"] = None
+            row["has_ykiho"] = False
+            row["hira_open_date"] = None
+            row["hira_last_event_type"] = None
+            row["hira_last_event_date"] = None
+            row["pharmacist_count"] = 0
+            row["herbal_pharmacist_count"] = 0
+            row["is_herbal_pharmacy"] = False
+            row["is_cross_employed"] = False
+            row["hira_staff_fetched_at"] = None
+            row["hira_staff_total_count"] = None
+            continue
+        seen_ykiho.add(yk)
+
+    deduped = {r["id"]: r for r in rows if r.get("id")}
+    rows = list(deduped.values())
+
+    cols = list(rows[0].keys()) if rows else []
+    if not cols:
+        return 0
+    col_list = ", ".join(cols)
+    update_cols = ", ".join(f"{c} = excluded.{c}" for c in cols if c != "id")
+
+    statements = []
+    for i in range(0, len(rows), batch_size):
+        chunk = rows[i:i + batch_size]
+        vals = [
+            "(" + ", ".join(_sql_lit(r.get(c)) for c in cols) + ")"
+            for r in chunk
+        ]
+        statements.append(
+            f"INSERT INTO pharmacies ({col_list}) VALUES "
+            + ", ".join(vals)
+            + f" ON CONFLICT(id) DO UPDATE SET {update_cols};"
+        )
+
+    client.execute_statements(statements)
+    print(f"  Upserted {len(rows)}/{len(rows)} pharmacies to D1")
+    return len(rows)
+
+
+def d1_upsert_staff(
+    client: D1Client,
+    staff: dict[str, dict],
+    data_period: str,
+    skip_ykihos: set[str] | None = None,
+) -> int:
+    skip_ykihos = skip_ykihos or set()
+    now = datetime.now(timezone.utc).isoformat()
+    rows = []
+    for ykiho, info in staff.items():
+        if ykiho in skip_ykihos:
+            continue
+        if info.get("pharmacist", 0) > 0:
+            rows.append((ykiho, "071", "약사", int(info["pharmacist"]), data_period, now))
+        if info.get("herbal_pharmacist", 0) > 0:
+            rows.append((ykiho, "072", "한약사", int(info["herbal_pharmacist"]), data_period, now))
+
+    statements = []
+    for i in range(0, len(rows), 40):
+        chunk = rows[i:i + 40]
+        vals = ["(" + ", ".join(_sql_lit(x) for x in r) + ")" for r in chunk]
+        statements.append(
+            "INSERT INTO pharmacy_staff (ykiho, staff_type_code, staff_type_name, staff_count, data_period, updated_at) VALUES "
+            + ", ".join(vals)
+            + " ON CONFLICT(ykiho, staff_type_code) DO UPDATE SET "
+            "staff_type_name=excluded.staff_type_name, staff_count=excluded.staff_count, "
+            "data_period=excluded.data_period, updated_at=excluded.updated_at;"
+        )
+    client.execute_statements(statements)
+    return len(rows)
+
+
+def d1_upsert_mois_raw(_client: D1Client, rows: list[dict]) -> int:
+    """Store MOIS raw snapshot in private R2 bucket instead of bloating D1."""
+    if not rows or not r2_configured():
+        return 0
+    return upload_mois_raw_snapshot(rows)
+
+
+def d1_upsert_hira_opclo_raw(client: D1Client, rows: list[dict]) -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    deduped = {}
+    for row in rows:
+        ykiho = row.get("ykiho")
+        event_type = row.get("event_type")
+        event_date = _date_yyyymmdd_to_iso(row.get("event_date"))
+        if not ykiho or not event_type or not event_date:
+            continue
+        deduped[(ykiho, event_type, event_date)] = {
+            "ykiho": ykiho,
+            "name": row.get("name", ""),
+            "category": row.get("category", ""),
+            "sido": row.get("sido", ""),
+            "sido_code": row.get("sido_code", ""),
+            "address": row.get("address", ""),
+            "phone": row.get("phone", ""),
+            "event_type": event_type,
+            "event_date": event_date,
+            "crtr_ym": row.get("crtr_ym", ""),
+            "raw": json.dumps(row.get("raw", row), ensure_ascii=False),
+            "updated_at": now,
+        }
+    db_rows = list(deduped.values())
+    if not db_rows:
+        return 0
+    cols = list(db_rows[0].keys())
+    col_list = ", ".join(cols)
+    upd = ", ".join(f"{c}=excluded.{c}" for c in cols if c not in ("ykiho", "event_type", "event_date"))
+    statements = []
+    for i in range(0, len(db_rows), 20):
+        chunk = db_rows[i:i + 20]
+        vals = ["(" + ", ".join(_sql_lit(r.get(c)) for c in cols) + ")" for r in chunk]
+        statements.append(
+            f"INSERT INTO hira_opclo_raw ({col_list}) VALUES "
+            + ", ".join(vals)
+            + f" ON CONFLICT(ykiho, event_type, event_date) DO UPDATE SET {upd};"
+        )
+    client.execute_statements(statements)
+    return len(db_rows)
+
+
+def d1_fetch_staff_lookup_candidates(
+    client: D1Client,
+    baseline_date: date,
+    until_date: date,
+    limit: int | None = None,
+) -> list[dict]:
+    rows = client.query(
+        "SELECT id, name, ykiho, open_date, mois_license_date, hira_open_date, "
+        "hira_staff_fetched_at, business_status, mois_closed_date, has_ykiho "
+        "FROM pharmacies WHERE has_ykiho = 1 AND hira_staff_fetched_at IS NULL"
+    )
+    candidates = []
+    for row in rows:
+        _normalize_bool_fields(row)
+        if not row.get("ykiho") or row.get("mois_closed_date"):
+            continue
+        if row.get("business_status") not in (None, "", "영업/정상", "영업중"):
+            continue
+        raw_open = row.get("mois_license_date") or row.get("hira_open_date") or row.get("open_date")
+        if not raw_open:
+            continue
+        open_date = datetime.strptime(str(raw_open)[:10], "%Y-%m-%d").date()
+        if open_date < baseline_date or open_date > until_date:
+            continue
+        row["staff_lookup_open_date"] = open_date.isoformat()
+        candidates.append(row)
+        if limit and len(candidates) >= limit:
+            return candidates
+    return candidates
+
+
+def d1_fetch_staff_lookup_due_candidates(
+    client: D1Client,
+    limit: int,
+    refresh_days: int = 1,
+    parse_timestamp=None,
+) -> list[dict]:
+    cutoff = datetime.now(timezone.utc) - timedelta(days=refresh_days)
+    rows = client.query(
+        "SELECT id, name, ykiho, open_date, mois_license_date, hira_open_date, "
+        "hira_staff_fetched_at, business_status, mois_closed_date, has_ykiho "
+        "FROM pharmacies WHERE has_ykiho = 1 AND mois_closed_date IS NULL ORDER BY id"
+    )
+    candidates = [
+        _normalize_bool_fields(r)
+        for r in rows
+        if r.get("ykiho") and r.get("business_status") in (None, "", "영업/정상", "영업중")
+    ]
+    missing_ykihos = {r["ykiho"] for r in candidates if not r.get("hira_staff_fetched_at")}
+    fallback: dict[str, datetime] = {}
+    if missing_ykihos:
+        for table, col, where in (
+            ("hira_staff_lookup_raw", "fetched_at", ""),
+            ("pharmacy_staff", "updated_at", " WHERE data_period = 'on_demand'"),
+        ):
+            ts_rows = client.query(f"SELECT ykiho, MAX({col}) AS ts FROM {table}{where} GROUP BY ykiho")
+            for tr in ts_rows:
+                yk = tr.get("ykiho")
+                if yk in missing_ykihos and tr.get("ts") and yk not in fallback:
+                    ts = parse_timestamp(tr["ts"]) if parse_timestamp else datetime.fromisoformat(str(tr["ts"]).replace("Z", "+00:00"))
+                    if ts:
+                        fallback[yk] = ts
+
+    effective = {}
+    for r in candidates:
+        ts = parse_timestamp(r.get("hira_staff_fetched_at")) if parse_timestamp else None
+        effective[r["id"]] = ts or fallback.get(r["ykiho"])
+    candidates = [r for r in candidates if effective[r["id"]] is None or effective[r["id"]] <= cutoff]
+    candidates.sort(
+        key=lambda r: (
+            effective[r["id"]] is not None,
+            effective[r["id"]] or datetime.min.replace(tzinfo=timezone.utc),
+            r.get("mois_license_date") or r.get("hira_open_date") or r.get("open_date") or "",
+            r.get("id") or "",
+        )
+    )
+    return candidates[:limit]
+
+
+def d1_fetch_staff_lookup_updates(client: D1Client) -> dict[str, dict]:
+    rows = client.query(
+        "SELECT ykiho, pharmacist_count, herbal_pharmacist_count, "
+        "is_herbal_pharmacy, is_cross_employed, hira_staff_fetched_at, hira_staff_total_count "
+        "FROM pharmacies WHERE ykiho IS NOT NULL AND hira_staff_fetched_at IS NOT NULL"
+    )
+    return {r["ykiho"]: _normalize_bool_fields(r) for r in rows if r.get("ykiho")}
+
+
+def d1_fetch_pharmacy_staff_map(client: D1Client) -> dict[str, dict]:
+    staff_map: dict[str, dict] = {}
+    rows = client.query(
+        "SELECT ykiho, staff_type_code, staff_count, data_period, updated_at FROM pharmacy_staff"
+    )
+    for row in rows:
+        yk = row.get("ykiho")
+        if not yk:
+            continue
+        entry = staff_map.setdefault(yk, {"pharmacist": 0, "herbal_pharmacist": 0, "hira_staff_fetched_at": None})
+        code = str(row.get("staff_type_code") or "").strip()
+        count = int(row.get("staff_count") or 0)
+        if code == "071":
+            entry["pharmacist"] = count
+        elif code == "072":
+            entry["herbal_pharmacist"] = count
+        if row.get("data_period") == "on_demand" and row.get("updated_at"):
+            prev = entry.get("hira_staff_fetched_at")
+            if not prev or str(row["updated_at"]) > str(prev):
+                entry["hira_staff_fetched_at"] = row["updated_at"]
+
+    for row in client.query("SELECT ykiho, MAX(fetched_at) AS fetched_at FROM hira_staff_lookup_raw GROUP BY ykiho"):
+        yk = row.get("ykiho")
+        fa = row.get("fetched_at")
+        if not yk or not fa:
+            continue
+        entry = staff_map.setdefault(yk, {"pharmacist": 0, "herbal_pharmacist": 0, "hira_staff_fetched_at": None})
+        prev = entry.get("hira_staff_fetched_at")
+        if not prev or str(fa) > str(prev):
+            entry["hira_staff_fetched_at"] = fa
+    return staff_map
+
+
+def d1_fetch_hira_opclo_open_candidates(client: D1Client) -> list[dict]:
+    rows = client.query(
+        "SELECT ykiho, name, category, sido, address, phone, event_type, event_date "
+        "FROM hira_opclo_raw WHERE event_type = '개업'"
+    )
+    return [
+        {
+            "ykiho": (r.get("ykiho") or "").strip(),
+            "name": (r.get("name") or "").strip(),
+            "category": (r.get("category") or "약국").strip(),
+            "sido": (r.get("sido") or "").strip(),
+            "sigungu": "",
+            "address": (r.get("address") or "").strip(),
+            "phone": (r.get("phone") or "").strip(),
+            "open_date": (r.get("event_date") or "").replace("-", "").strip(),
+            "longitude": None,
+            "latitude": None,
+            "source": "hira_opclo_raw",
+        }
+        for r in rows
+        if (r.get("ykiho") or "").strip()
+    ]
+
+
+def d1_fetch_mois_cached_records(client: D1Client) -> tuple[list[dict], list[dict]]:
+    """Fallback loader reading active MOIS records from private R2 snapshot + active D1 IDs."""
+    from sources.mois_api import normalize_mois_record
+
+    active_rows = client.query(
+        "SELECT id, business_status, business_status_code, mois_closed_date FROM pharmacies"
+    )
+    active_ids = {r["id"] for r in active_rows if r.get("id") and not _is_existing_closed(r)}
+    raw_rows = download_mois_raw_snapshot()
+    pharmacies, animals = [], []
+    for row in raw_rows:
+        source = row.get("source")
+        if row.get("status_code") != "01":
+            continue
+        raw = row.get("raw")
+        if isinstance(raw, str):
+            raw = json.loads(raw)
+        if not isinstance(raw, dict):
+            continue
+        if source == "pharmacy":
+            if active_ids and row.get("mng_no") not in active_ids:
+                continue
+            rec = normalize_mois_record(raw, source="pharmacy")
+            if rec:
+                pharmacies.append(rec)
+        elif source == "animal_pharmacy":
+            rec = normalize_mois_record(raw, source="animal_pharmacy")
+            if rec:
+                animals.append(rec)
+    return pharmacies, animals
+
+
+def d1_upsert_staff_lookup_result(
+    client: D1Client,
+    pharmacy: dict,
+    rows: list[dict],
+    total_count: int,
+    fetched_at: str | None = None,
+) -> int:
+    fetched_at = fetched_at or datetime.now(timezone.utc).isoformat()
+    ykiho = pharmacy["ykiho"]
+    statements = []
+    raw_count = 0
+    for row in rows:
+        code = row.get("staff_type_code")
+        if not code:
+            continue
+        yk = row.get("ykiho") or ykiho
+        pname = row.get("pharmacy_name") or pharmacy.get("name", "")
+        sname = row.get("staff_type_name")
+        scount = int(row.get("staff_count") or 0)
+        raw_json = json.dumps(row.get("raw", row), ensure_ascii=False)
+        statements.append(
+            "INSERT INTO hira_staff_lookup_raw (ykiho, staff_type_code, staff_type_name, staff_count, pharmacy_name, raw, fetched_at, updated_at) "
+            f"VALUES ({_sql_lit(yk)}, {_sql_lit(code)}, {_sql_lit(sname)}, {_sql_lit(scount)}, {_sql_lit(pname)}, {_sql_lit(raw_json)}, {_sql_lit(fetched_at)}, {_sql_lit(fetched_at)}) "
+            "ON CONFLICT(ykiho, staff_type_code) DO UPDATE SET "
+            "staff_type_name=excluded.staff_type_name, staff_count=excluded.staff_count, "
+            "pharmacy_name=excluded.pharmacy_name, raw=excluded.raw, fetched_at=excluded.fetched_at, updated_at=excluded.updated_at;"
+        )
+        statements.append(
+            "INSERT INTO pharmacy_staff (ykiho, pharmacy_name, staff_type_code, staff_type_name, staff_count, data_period, updated_at) "
+            f"VALUES ({_sql_lit(yk)}, {_sql_lit(pname)}, {_sql_lit(code)}, {_sql_lit(sname)}, {_sql_lit(scount)}, 'on_demand', {_sql_lit(fetched_at)}) "
+            "ON CONFLICT(ykiho, staff_type_code) DO UPDATE SET "
+            "pharmacy_name=excluded.pharmacy_name, staff_type_name=excluded.staff_type_name, "
+            "staff_count=excluded.staff_count, data_period='on_demand', updated_at=excluded.updated_at;"
+        )
+        raw_count += 1
+
+    pharmacist_count = sum(
+        int(r.get("staff_count") or 0) for r in rows
+        if r.get("staff_type_code") == "071" or r.get("staff_type_name") == "약사"
+    )
+    herbal_count = sum(
+        int(r.get("staff_count") or 0) for r in rows
+        if r.get("staff_type_code") == "072" or r.get("staff_type_name") == "한약사"
+    )
+    statements.append(
+        "UPDATE pharmacies SET "
+        f"pharmacist_count={pharmacist_count}, herbal_pharmacist_count={herbal_count}, "
+        f"is_herbal_pharmacy={1 if herbal_count > 0 else 0}, "
+        f"is_cross_employed={1 if (pharmacist_count > 0 and herbal_count > 0) else 0}, "
+        f"hira_staff_fetched_at={_sql_lit(fetched_at)}, hira_staff_total_count={_sql_lit(total_count)}, "
+        f"updated_at={_sql_lit(fetched_at)} WHERE id={_sql_lit(pharmacy['id'])};"
+    )
+    client.execute_statements(statements)
+    return raw_count
+
+
+def d1_update_freshness(client: D1Client, source: str, data_date: str, record_count: int, notes: str = ""):
+    now = datetime.now(timezone.utc).isoformat()
+    client.execute(
+        "INSERT INTO data_freshness (source, last_sync, data_date, record_count, notes) "
+        "VALUES (?, ?, ?, ?, ?) "
+        "ON CONFLICT(source) DO UPDATE SET last_sync=excluded.last_sync, data_date=excluded.data_date, "
+        "record_count=excluded.record_count, notes=excluded.notes",
+        [source, now, data_date, record_count, notes],
+    )
+
+
+def d1_fetch_active_pharmacies_for_markers(client: D1Client) -> list[dict]:
+    rows = client.query(
+        "SELECT id, name, longitude, latitude, is_herbal_pharmacy, is_animal_pharmacy, "
+        "is_cross_employed, has_ykiho, sido, sigungu, phone, mois_license_date, "
+        "hira_open_date, open_date, mois_closed_date, business_status "
+        "FROM pharmacies"
+    )
+    return [_normalize_bool_fields(r) for r in rows]
+
+
+def d1_detect_changes(
+    client: D1Client,
+    new_pharmacies: list[dict],
+    max_change_log_rows: int = 2000,
+) -> dict:
+    existing_rows = client.query(
+        "SELECT id, name, pharmacist_count, herbal_pharmacist_count, "
+        "hira_staff_fetched_at, is_animal_pharmacy, business_status, "
+        "business_status_code, mois_closed_date FROM pharmacies"
+    )
+    existing = {r["id"]: _normalize_bool_fields(r) for r in existing_rows}
+    new_ids_set = {p["id"] for p in new_pharmacies}
+    active_existing = {pid: row for pid, row in existing.items() if not _is_existing_closed(row)}
+    active_existing_ids_set = set(active_existing.keys())
+
+    opened = new_ids_set - active_existing_ids_set
+    closed = active_existing_ids_set - new_ids_set
+
+    changed = []
+    for p in new_pharmacies:
+        pid = p["id"]
+        if pid not in active_existing or pid in opened:
+            continue
+        old = active_existing[pid]
+        diffs = {}
+        preserve_existing_staff = bool(old.get("hira_staff_fetched_at")) and (
+            not p.get("hira_staff_fetched_at")
+            or str(p.get("hira_staff_fetched_at")) <= str(old.get("hira_staff_fetched_at"))
+        )
+        if not preserve_existing_staff:
+            if p.get("pharmacist_count", 0) != (old.get("pharmacist_count") or 0):
+                diffs["pharmacist_count"] = {"old": old.get("pharmacist_count", 0), "new": p.get("pharmacist_count", 0)}
+            if p.get("herbal_pharmacist_count", 0) != (old.get("herbal_pharmacist_count") or 0):
+                diffs["herbal_pharmacist_count"] = {"old": old.get("herbal_pharmacist_count", 0), "new": p.get("herbal_pharmacist_count", 0)}
+        if bool(p.get("is_animal_pharmacy", False)) != bool(old.get("is_animal_pharmacy", False)):
+            diffs["is_animal_pharmacy"] = {"old": bool(old.get("is_animal_pharmacy", False)), "new": bool(p.get("is_animal_pharmacy", False))}
+        if diffs:
+            changed.append({"id": pid, "name": p.get("name", ""), "diffs": diffs})
+
+    new_by_id = {p["id"]: p.get("name", "") for p in new_pharmacies}
+    now = datetime.now(timezone.utc).isoformat()
+    changelog_rows = []
+    for pid in opened:
+        changelog_rows.append((pid, new_by_id.get(pid, ""), "opened", None, now))
+    for pid in closed:
+        changelog_rows.append((pid, active_existing.get(pid, {}).get("name", ""), "closed", None, now))
+
+    changed_changelog_skipped = len(changed) > max_change_log_rows
+    if changed_changelog_skipped:
+        print(
+            f"  Skipping bulk changelog insert for {len(changed)} changed rows "
+            f"(exceeds cap {max_change_log_rows}); opened/closed rows still recorded"
+        )
+    else:
+        for c in changed:
+            etype = "staff_changed" if any(k in c["diffs"] for k in ("pharmacist_count", "herbal_pharmacist_count")) else "info_changed"
+            changelog_rows.append((c["id"], c["name"], etype, json.dumps(c["diffs"], ensure_ascii=False), now))
+
+    statements = []
+    for i in range(0, len(changelog_rows), 40):
+        chunk = changelog_rows[i:i + 40]
+        vals = ["(" + ", ".join(_sql_lit(x) for x in r) + ")" for r in chunk]
+        statements.append(
+            "INSERT INTO pharmacy_changelog (pharmacy_id, pharmacy_name, event_type, details, detected_at) VALUES "
+            + ", ".join(vals) + ";"
+        )
+    if closed:
+        closed_sorted = sorted(closed)
+        for i in range(0, len(closed_sorted), 80):
+            id_list = ", ".join(_sql_lit(pid) for pid in closed_sorted[i:i + 80])
+            statements.append(
+                f"UPDATE pharmacies SET business_status='폐업', business_status_code='03', updated_at={_sql_lit(now)} "
+                f"WHERE id IN ({id_list});"
+            )
+    client.execute_statements(statements)
+
+    return {
+        "new_count": len(opened),
+        "closed_count": len(closed),
+        "changed_count": len(changed),
+        "changed_changelog_skipped": changed_changelog_skipped,
+    }
+
+
+def d1_prune_old_changelog(client: D1Client, retention_days: int = 90) -> int:
+    if retention_days <= 0:
+        return 0
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+    res = client.execute(
+        "DELETE FROM pharmacy_changelog WHERE event_type IN ('staff_changed', 'info_changed') AND detected_at < ?",
+        [cutoff],
+    )
+    return int((res.get("meta") or {}).get("changes") or 0)
+
+
+def d1_log_sync(
+    client: D1Client,
+    sync_type: str,
+    started_at: str,
+    status: str,
+    pharmacy_count: int = 0,
+    animal_count: int = 0,
+    staff_count: int = 0,
+    errors=None,
+    metadata=None,
+    new_pharmacies: int = 0,
+    closed_pharmacies: int = 0,
+    changed_pharmacies: int = 0,
+):
+    now = datetime.now(timezone.utc).isoformat()
+    errors_json = redact_secrets(json.dumps(errors, ensure_ascii=False)) if errors is not None else None
+    meta_json = redact_secrets(json.dumps(metadata, ensure_ascii=False)) if metadata is not None else None
+    client.execute(
+        "INSERT INTO sync_log (sync_type, started_at, completed_at, status, pharmacy_count, "
+        "animal_count, staff_count, errors, metadata, new_pharmacies, closed_pharmacies, changed_pharmacies) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            sync_type, started_at, now, status, pharmacy_count, animal_count,
+            staff_count, errors_json, meta_json, new_pharmacies, closed_pharmacies, changed_pharmacies,
+        ],
+    )

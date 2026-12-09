@@ -3,6 +3,26 @@ import os
 import re
 from datetime import date, datetime, timedelta, timezone
 from supabase import create_client
+from load.d1_client import (
+    D1Client,
+    d1_detect_changes,
+    d1_fetch_active_pharmacies_for_markers,
+    d1_fetch_hira_opclo_open_candidates,
+    d1_fetch_mois_cached_records,
+    d1_fetch_pharmacy_staff_map,
+    d1_fetch_staff_lookup_candidates,
+    d1_fetch_staff_lookup_due_candidates,
+    d1_fetch_staff_lookup_updates,
+    d1_log_sync,
+    d1_prune_old_changelog,
+    d1_update_freshness,
+    d1_upsert_hira_opclo_raw,
+    d1_upsert_mois_raw,
+    d1_upsert_pharmacies,
+    d1_upsert_staff,
+    d1_upsert_staff_lookup_result,
+    is_d1_enabled,
+)
 from utils.redaction import redact_secrets
 
 
@@ -41,12 +61,16 @@ def _date_yyyymmdd_to_iso(value: str | None):
 
 
 def get_client():
+    if is_d1_enabled():
+        return D1Client()
     url = os.environ["SUPABASE_URL"]
     key = os.environ["SUPABASE_SERVICE_KEY"]
     return create_client(url, key)
 
 
 def upsert_pharmacies(client, pharmacies: list[dict], batch_size: int = 500) -> int:
+    if isinstance(client, D1Client):
+        return d1_upsert_pharmacies(client, pharmacies)
     rows = []
     for p in pharmacies:
         lng, lat = p.get("longitude"), p.get("latitude")
@@ -188,6 +212,8 @@ def upsert_staff(
     data_period: str,
     skip_ykihos: set[str] | None = None,
 ) -> int:
+    if isinstance(client, D1Client):
+        return d1_upsert_staff(client, staff, data_period, skip_ykihos=skip_ykihos)
     skip_ykihos = skip_ykihos or set()
     rows = []
     for ykiho, info in staff.items():
@@ -217,6 +243,8 @@ def upsert_staff(
 
 
 def upsert_mois_raw(client, rows: list[dict], batch_size: int = 500) -> int:
+    if isinstance(client, D1Client):
+        return d1_upsert_mois_raw(client, rows)
     rows = _dedupe_rows_by_keys(rows, ("source", "mng_no"))
     count = 0
     for batch in _chunks(rows, batch_size):
@@ -230,6 +258,8 @@ def upsert_mois_raw(client, rows: list[dict], batch_size: int = 500) -> int:
 
 
 def upsert_hira_opclo_raw(client, rows: list[dict], batch_size: int = 500) -> int:
+    if isinstance(client, D1Client):
+        return d1_upsert_hira_opclo_raw(client, rows)
     db_rows = []
     for row in rows:
         ykiho = row.get("ykiho")
@@ -287,6 +317,8 @@ def fetch_staff_lookup_candidates(
     until_date: date,
     limit: int | None = None,
 ) -> list[dict]:
+    if isinstance(client, D1Client):
+        return d1_fetch_staff_lookup_candidates(client, baseline_date, until_date, limit=limit)
     """Find active ykiho pharmacies opened after the staff CSV baseline.
 
     These are pharmacies missing post-CSV staff composition and should receive
@@ -373,6 +405,10 @@ def fetch_staff_lookup_due_candidates(
     limit: int,
     refresh_days: int = 1,
 ) -> list[dict]:
+    if isinstance(client, D1Client):
+        return d1_fetch_staff_lookup_due_candidates(
+            client, limit=limit, refresh_days=refresh_days, parse_timestamp=_parse_timestamp
+        )
     """Find active ykiho pharmacies due for rolling HIRA staff lookup.
 
     Priority is:
@@ -430,6 +466,8 @@ def fetch_staff_lookup_due_candidates(
 
 
 def fetch_staff_lookup_updates(client) -> dict[str, dict]:
+    if isinstance(client, D1Client):
+        return d1_fetch_staff_lookup_updates(client)
     updates = {}
     offset = 0
     while True:
@@ -455,6 +493,8 @@ def fetch_staff_lookup_updates(client) -> dict[str, dict]:
 
 
 def fetch_pharmacy_staff_map(client) -> dict[str, dict]:
+    if isinstance(client, D1Client):
+        return d1_fetch_pharmacy_staff_map(client)
     """Load persisted staff counts from pharmacy_staff (+ fetched_at from hira_staff_lookup_raw).
 
     Returns {ykiho: {pharmacist: int, herbal_pharmacist: int, hira_staff_fetched_at?: str}}.
@@ -528,6 +568,8 @@ def fetch_pharmacy_staff_map(client) -> dict[str, dict]:
 
 
 def fetch_hira_opclo_open_candidates(client) -> list[dict]:
+    if isinstance(client, D1Client):
+        return d1_fetch_hira_opclo_open_candidates(client)
     """Load persisted HIRA opening events from hira_opclo_raw as matcher candidates."""
     candidates = []
     offset = 0
@@ -564,6 +606,8 @@ def fetch_hira_opclo_open_candidates(client) -> list[dict]:
 
 
 def fetch_mois_cached_records(client) -> tuple[list[dict], list[dict]]:
+    if isinstance(client, D1Client):
+        return d1_fetch_mois_cached_records(client)
     """Fallback loader reading active MOIS pharmacy/animal records persisted in Supabase."""
     from sources.mois_api import normalize_mois_record
 
@@ -624,6 +668,8 @@ def upsert_staff_lookup_result(
     total_count: int,
     fetched_at: str | None = None,
 ) -> int:
+    if isinstance(client, D1Client):
+        return d1_upsert_staff_lookup_result(client, pharmacy, rows, total_count, fetched_at=fetched_at)
     fetched_at = fetched_at or datetime.now(timezone.utc).isoformat()
     ykiho = pharmacy["ykiho"]
 
@@ -692,6 +738,8 @@ def upsert_staff_lookup_result(
 
 
 def update_freshness(client, source: str, data_date: str, record_count: int, notes: str = ""):
+    if isinstance(client, D1Client):
+        return d1_update_freshness(client, source, data_date, record_count, notes=notes)
     client.table("data_freshness").upsert({
         "source": source,
         "last_sync": datetime.now(timezone.utc).isoformat(),
@@ -702,6 +750,8 @@ def update_freshness(client, source: str, data_date: str, record_count: int, not
 
 
 def fetch_active_pharmacies_for_markers(client, batch_size: int = 1000) -> list[dict]:
+    if isinstance(client, D1Client):
+        return d1_fetch_active_pharmacies_for_markers(client)
     """Load the post-upsert public pharmacy rows used to build markers.json."""
     rows = []
     offset = 0
@@ -739,6 +789,8 @@ def detect_changes(
     if max_change_log_rows is None:
         raw_cap = os.environ.get("MAX_CHANGELOG_DIFF_ROWS", "").strip()
         max_change_log_rows = int(raw_cap) if raw_cap else DEFAULT_MAX_CHANGELOG_DIFF_ROWS
+    if isinstance(client, D1Client):
+        return d1_detect_changes(client, new_pharmacies, max_change_log_rows=max_change_log_rows)
 
     # Fetch existing IDs from DB
     existing = {}
@@ -849,6 +901,8 @@ def detect_changes(
 
 def prune_old_changelog(client, retention_days: int = 90) -> int:
     """Delete aged staff_changed/info_changed changelog rows while preserving all opened/closed history."""
+    if isinstance(client, D1Client):
+        return d1_prune_old_changelog(client, retention_days=retention_days)
     if retention_days <= 0:
         return 0
     cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
@@ -887,6 +941,14 @@ def log_sync(client, sync_type: str, started_at, status: str,
              pharmacy_count: int = 0, animal_count: int = 0,
              staff_count: int = 0, errors=None, metadata=None,
              new_pharmacies: int = 0, closed_pharmacies: int = 0, changed_pharmacies: int = 0):
+    if isinstance(client, D1Client):
+        return d1_log_sync(
+            client, sync_type, started_at, status,
+            pharmacy_count=pharmacy_count, animal_count=animal_count,
+            staff_count=staff_count, errors=errors, metadata=metadata,
+            new_pharmacies=new_pharmacies, closed_pharmacies=closed_pharmacies,
+            changed_pharmacies=changed_pharmacies,
+        )
     client.table("sync_log").insert({
         "sync_type": sync_type,
         "started_at": started_at,

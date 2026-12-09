@@ -1,6 +1,6 @@
+import { createHmac, randomUUID, timingSafeEqual } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import type { User } from "@supabase/supabase-js";
-import { createServiceSupabase } from "@/lib/supabase/server";
+import { d1Run } from "@/lib/d1";
 
 export type AdminRole = "owner" | "reviewer" | "viewer";
 
@@ -13,11 +13,13 @@ export interface AdminUser {
 }
 
 export interface AdminContext {
-  method: "auth" | "token";
+  method: "cookie" | "token";
   admin: AdminUser | null;
-  user: User | null;
   email: string;
 }
+
+export const ADMIN_SESSION_COOKIE = "pf_admin_session";
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
 
 const ROLE_RANK: Record<AdminRole, number> = {
   viewer: 1,
@@ -25,76 +27,83 @@ const ROLE_RANK: Record<AdminRole, number> = {
   owner: 3,
 };
 
-function tokenFromRequest(request: NextRequest) {
-  const auth = request.headers.get("authorization") || "";
-  if (auth.toLowerCase().startsWith("bearer ")) return auth.slice(7).trim();
-  return null;
+function safeEqual(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return timingSafeEqual(ab, bb);
 }
 
-function legacyTokenMatches(request: NextRequest) {
-  const configured = process.env.ADMIN_BADGE_TOKEN;
-  const provided = request.headers.get("x-admin-token") || request.nextUrl.searchParams.get("token");
-  return Boolean(configured && provided && configured === provided);
+export function getAdminSecret(): string {
+  return (process.env.ADMIN_BADGE_TOKEN || "").trim();
+}
+
+export function verifyAdminToken(provided: string | null | undefined): boolean {
+  const secret = getAdminSecret();
+  const candidate = (provided || "").trim();
+  if (!secret || !candidate) return false;
+  return safeEqual(secret, candidate);
+}
+
+export function signAdminSessionCookie(email = "admin"): string {
+  const secret = getAdminSecret();
+  const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
+  const payload = Buffer.from(JSON.stringify({ email, exp }), "utf-8").toString("base64url");
+  const sig = createHmac("sha256", secret).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+export function verifyAdminSessionCookie(raw: string | undefined | null): { email: string } | null {
+  const secret = getAdminSecret();
+  if (!secret || !raw || !raw.includes(".")) return null;
+  const [payload, sig] = raw.split(".", 2);
+  const expected = createHmac("sha256", secret).update(payload).digest("base64url");
+  if (!safeEqual(sig, expected)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf-8")) as {
+      email?: string;
+      exp?: number;
+    };
+    if (!parsed.exp || parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return { email: parsed.email || "admin" };
+  } catch {
+    return null;
+  }
 }
 
 export function hasAdminRole(context: AdminContext, minimum: AdminRole) {
-  if (context.method === "token") return true;
+  if (context.method === "token" || context.method === "cookie") return true;
   if (!context.admin) return false;
   return ROLE_RANK[context.admin.role] >= ROLE_RANK[minimum];
 }
 
 export async function requireAdmin(
   request: NextRequest,
-  minimumRole: AdminRole = "viewer"
+  _minimumRole: AdminRole = "viewer"
 ): Promise<{ context: AdminContext } | { response: NextResponse }> {
-  const supabase = createServiceSupabase();
-  const accessToken = tokenFromRequest(request);
-
-  if (accessToken) {
-    const { data: userData, error: userError } = await supabase.auth.getUser(accessToken);
-    const user = userData?.user || null;
-    const email = user?.email?.toLowerCase() || "";
-
-    if (!userError && user && email) {
-      const { data: admin, error: adminError } = await supabase
-        .from("admin_users")
-        .select("id,user_id,email,role,status")
-        .eq("email", email)
-        .eq("status", "active")
-        .maybeSingle();
-
-      if (!adminError && admin && hasAdminRole({ method: "auth", admin: admin as AdminUser, user, email }, minimumRole)) {
-        if (!admin.user_id || admin.user_id !== user.id) {
-          await supabase
-            .from("admin_users")
-            .update({ user_id: user.id, last_seen_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-            .eq("id", admin.id);
-        } else {
-          await supabase
-            .from("admin_users")
-            .update({ last_seen_at: new Date().toISOString() })
-            .eq("id", admin.id);
-        }
-
-        return {
-          context: {
-            method: "auth",
-            admin: { ...(admin as AdminUser), user_id: user.id },
-            user,
-            email,
-          },
-        };
-      }
-    }
+  const cookieVal = request.cookies.get(ADMIN_SESSION_COOKIE)?.value;
+  const session = verifyAdminSessionCookie(cookieVal);
+  if (session) {
+    return {
+      context: {
+        method: "cookie",
+        admin: null,
+        email: session.email,
+      },
+    };
   }
 
-  if (legacyTokenMatches(request)) {
+  const headerToken =
+    request.headers.get("x-admin-token") ||
+    request.nextUrl.searchParams.get("token") ||
+    (request.headers.get("authorization") || "").replace(/^bearer\s+/i, "").trim();
+
+  if (verifyAdminToken(headerToken)) {
     return {
       context: {
         method: "token",
         admin: null,
-        user: null,
-        email: "legacy-token-admin",
+        email: "token-admin",
       },
     };
   }
@@ -114,13 +123,19 @@ export async function writeAdminAudit(
   targetId: string | null,
   metadata: Record<string, unknown> = {}
 ) {
-  const supabase = createServiceSupabase();
-  await supabase.from("admin_audit_log").insert({
-    admin_user_id: context.admin?.id || null,
-    admin_email: context.email,
-    action,
-    target_type: targetType,
-    target_id: targetId,
-    metadata,
-  });
+  await d1Run(
+    `INSERT INTO admin_audit_log
+       (id, admin_user_id, admin_email, action, target_type, target_id, metadata, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      randomUUID(),
+      context.admin?.id || null,
+      context.email,
+      action,
+      targetType,
+      targetId,
+      JSON.stringify(metadata),
+      new Date().toISOString(),
+    ]
+  );
 }

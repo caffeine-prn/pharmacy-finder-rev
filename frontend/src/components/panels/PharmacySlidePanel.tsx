@@ -13,7 +13,6 @@ import {
 } from "@phosphor-icons/react";
 import { usePharmacyStore } from "@/lib/store";
 import { trackAnalyticsEvent } from "@/lib/analytics";
-import { supabase } from "@/lib/supabase/client";
 import type { Pharmacy, PharmacyBadgeAssertion } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
 import { Skeleton } from "@/components/ui/Skeleton";
@@ -49,30 +48,25 @@ export function PharmacySlidePanel() {
 
     let ignore = false;
     setLoading(true);
-    Promise.all([
-      supabase
-        .from("pharmacies")
-        .select("*")
-        .eq("id", selectedPharmacyId)
-        .single(),
-      supabase
-        .from("pharmacy_badge_assertions")
-        .select("*")
-        .eq("pharmacy_id", selectedPharmacyId)
-        .eq("assertion_status", "published")
-        .order("confirmed_at", { ascending: false }),
-    ]).then(([pharmacyResult, assertionsResult]) => {
-      if (ignore) return;
-      if (pharmacyResult.error) {
-        console.error("Failed to fetch pharmacy:", pharmacyResult.error);
+    fetch(`/api/pharmacy/${encodeURIComponent(selectedPharmacyId)}`, { cache: "no-store" })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then((payload) => {
+        if (ignore) return;
+        const { badge_assertions, ...pharmacyData } = payload;
+        setPharmacy(pharmacyData as Pharmacy);
+        setBadgeAssertions((badge_assertions || []) as PharmacyBadgeAssertion[]);
+        setLoading(false);
+      })
+      .catch((error) => {
+        if (ignore) return;
+        console.error("Failed to fetch pharmacy:", error);
         setPharmacy(null);
         setBadgeAssertions([]);
-      } else {
-        setPharmacy(pharmacyResult.data as Pharmacy);
-        setBadgeAssertions((assertionsResult.data || []) as PharmacyBadgeAssertion[]);
-      }
-      setLoading(false);
-    });
+        setLoading(false);
+      });
 
     return () => {
       ignore = true;

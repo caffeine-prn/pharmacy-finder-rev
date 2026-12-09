@@ -79,22 +79,19 @@ export function NearbyHerbalExperience() {
   }, []);
 
   useEffect(() => {
-    import("@/lib/supabase/client").then(({ supabase }) => {
-      supabase
-        .from("pharmacy_badge_assertions")
-        .select("pharmacy_id")
-        .eq("badge_type", "unregistered_herbal_staff")
-        .eq("assertion_status", "published")
-        .then(({ data, error }) => {
-          if (error || !data?.length) return;
-          const reportedIds = new Set(data.map((row) => row.pharmacy_id as string));
-          setMarkers((current) =>
-            current.map((marker) =>
-              reportedIds.has(marker.id) ? { ...marker, hr: true } : marker
-            )
-          );
-        });
-    });
+    fetch("/api/badge-assertions")
+      .then((res) => (res.ok ? res.json() : { pharmacyIds: [] }))
+      .then((data: { pharmacyIds?: string[] }) => {
+        const ids = data.pharmacyIds || [];
+        if (!ids.length) return;
+        const reportedIds = new Set(ids);
+        setMarkers((current) =>
+          current.map((marker) =>
+            reportedIds.has(marker.id) ? { ...marker, hr: true } : marker
+          )
+        );
+      })
+      .catch(() => {});
   }, []);
 
   const herbalMarkers = useMemo(
