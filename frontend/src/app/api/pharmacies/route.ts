@@ -1,6 +1,7 @@
 // frontend/src/app/api/pharmacies/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { createServerSupabase } from "@/lib/supabase/server";
+import { applySidoFilter } from "@/lib/sido";
 import type { SortField, SortDirection } from "@/lib/types";
 
 const VALID_SORT_FIELDS: SortField[] = [
@@ -80,7 +81,7 @@ export async function GET(request: NextRequest) {
     );
   }
   if (sido) {
-    query = query.eq("sido", sido);
+    query = applySidoFilter(query, sido);
   }
   if (sigungu) {
     query = query.eq("sigungu", sigungu);

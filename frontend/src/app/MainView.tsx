@@ -8,6 +8,7 @@ import { FilterBar } from "@/components/panels/FilterBar";
 import { PharmacySlidePanel } from "@/components/panels/PharmacySlidePanel";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { trackAnalyticsEvent } from "@/lib/analytics";
+import { SIDO_LIST, matchesSidoFilter } from "@/lib/sido";
 import Link from "next/link";
 
 // Dynamic imports to avoid SSR issues
@@ -83,13 +84,15 @@ function TableSearchFilters() {
     markers,
   } = usePharmacyStore();
 
-  const SIDO_LIST = [
-    "서울", "부산", "대구", "인천", "광주", "대전", "울산", "세종",
-    "경기", "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주",
-  ];
-
   const sigunguList = filters.sido
-    ? Array.from(new Set(markers.filter((m) => m.s === filters.sido).map((m) => m.g))).sort()
+    ? Array.from(
+        new Set(
+          markers
+            .filter((m) => matchesSidoFilter(m.s, m.g, filters.sido))
+            .map((m) => m.g)
+            .filter(Boolean)
+        )
+      ).sort()
     : [];
 
   const trackFilter = (filter: string, enabled: boolean) => {

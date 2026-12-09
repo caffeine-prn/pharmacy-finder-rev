@@ -5,11 +5,7 @@ import { MagnifyingGlass, X } from "@phosphor-icons/react";
 import Link from "next/link";
 import { usePharmacyStore } from "@/lib/store";
 import { trackAnalyticsEvent } from "@/lib/analytics";
-
-const SIDO_LIST = [
-  "서울", "부산", "대구", "인천", "광주", "대전", "울산", "세종",
-  "경기", "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주",
-];
+import { SIDO_LIST, matchesSidoFilter } from "@/lib/sido";
 
 export function SearchPanel() {
   const { filters, setSearch, setSido, setSigungu, markers } = usePharmacyStore();
@@ -28,7 +24,7 @@ export function SearchPanel() {
     if (!filters.sido) return [];
     const set = new Set<string>();
     markers.forEach((m) => {
-      if (m.s === filters.sido && m.g) set.add(m.g);
+      if (matchesSidoFilter(m.s, m.g, filters.sido) && m.g) set.add(m.g);
     });
     return Array.from(set).sort();
   }, [markers, filters.sido]);

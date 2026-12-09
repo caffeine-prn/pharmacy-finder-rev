@@ -1,6 +1,7 @@
 from load.supabase_loader import (
     _parse_timestamp,
     detect_changes,
+    prune_old_changelog,
     upsert_mois_raw,
     upsert_pharmacies,
     upsert_staff,
@@ -318,3 +319,117 @@ def test_detect_changes_marks_missing_active_pharmacies_closed_once():
     assert update_call[2]["business_status_code"] == "03"
     assert update_call[2]["updated_at"]
     assert ("pharmacies", "in", "id", ["P1"]) in client.calls
+
+
+def test_detect_changes_skips_false_staff_diff_when_on_demand_fetched():
+    client = _DetectClient([
+        {
+            "id": "P1",
+            "name": "온디맨드약국",
+            "business_status": "영업/정상",
+            "business_status_code": "01",
+            "mois_closed_date": None,
+            "pharmacist_count": 3,
+            "herbal_pharmacist_count": 1,
+            "hira_staff_fetched_at": "2026-11-15T00:00:00+00:00",
+            "is_animal_pharmacy": False,
+        },
+    ])
+
+    stats = detect_changes(client, [{
+        "id": "P1",
+        "name": "온디맨드약국",
+        "pharmacist_count": 1,
+        "herbal_pharmacist_count": 0,
+        "hira_staff_fetched_at": None,
+        "is_animal_pharmacy": False,
+    }])
+
+    assert stats["changed_count"] == 0
+    assert stats["changed_changelog_skipped"] is False
+    assert not any(call[0] == "pharmacy_changelog" and call[1] == "insert" for call in client.calls)
+
+
+def test_detect_changes_skips_mass_changed_rows_but_preserves_opened_closed():
+    client = _DetectClient([
+        {
+            "id": "P_CLOSED",
+            "name": "폐업약국",
+            "business_status": "영업/정상",
+            "business_status_code": "01",
+            "mois_closed_date": None,
+            "pharmacist_count": 1,
+            "herbal_pharmacist_count": 0,
+            "is_animal_pharmacy": False,
+        },
+        {
+            "id": "P1",
+            "name": "약국1",
+            "business_status": "영업/정상",
+            "business_status_code": "01",
+            "mois_closed_date": None,
+            "pharmacist_count": 1,
+            "herbal_pharmacist_count": 0,
+            "is_animal_pharmacy": False,
+        },
+        {
+            "id": "P2",
+            "name": "약국2",
+            "business_status": "영업/정상",
+            "business_status_code": "01",
+            "mois_closed_date": None,
+            "pharmacist_count": 1,
+            "herbal_pharmacist_count": 0,
+            "is_animal_pharmacy": False,
+        },
+    ])
+
+    stats = detect_changes(
+        client,
+        [
+            {"id": "P_NEW", "name": "신규약국", "pharmacist_count": 1, "herbal_pharmacist_count": 0},
+            {"id": "P1", "name": "약국1", "pharmacist_count": 2, "herbal_pharmacist_count": 0},
+            {"id": "P2", "name": "약국2", "pharmacist_count": 2, "herbal_pharmacist_count": 0},
+        ],
+        max_change_log_rows=1,
+    )
+
+    assert stats["new_count"] == 1
+    assert stats["closed_count"] == 1
+    assert stats["changed_count"] == 2
+    assert stats["changed_changelog_skipped"] is True
+    insert_call = next(call for call in client.calls if call[0] == "pharmacy_changelog" and call[1] == "insert")
+    inserted_types = {row["event_type"] for row in insert_call[2]}
+    assert inserted_types == {"opened", "closed"}
+
+
+def test_prune_old_changelog_deletes_only_staff_and_info_events():
+    calls = []
+
+    class _PruneQuery:
+        def delete(self):
+            calls.append(("delete",))
+            return self
+
+        def in_(self, col, vals):
+            calls.append(("in_", col, vals))
+            return self
+
+        def lt(self, col, val):
+            calls.append(("lt", col, val))
+            return self
+
+        def execute(self):
+            return type("Resp", (), {"data": [{"id": 1}, {"id": 2}]})()
+
+    class _PruneClient:
+        def table(self, name):
+            calls.append(("table", name))
+            return _PruneQuery()
+
+    pruned = prune_old_changelog(_PruneClient(), retention_days=90)
+    assert pruned == 2
+    assert ("table", "pharmacy_changelog") in calls
+    assert ("in_", "event_type", ["staff_changed", "info_changed"]) in calls
+    assert any(c[0] == "lt" and c[1] == "detected_at" for c in calls)
+    assert prune_old_changelog(_PruneClient(), retention_days=0) == 0

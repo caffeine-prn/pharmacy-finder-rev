@@ -44,7 +44,7 @@ from load.supabase_loader import (
     fetch_staff_lookup_updates, upsert_staff_lookup_result,
     fetch_active_pharmacies_for_markers,
     fetch_pharmacy_staff_map, fetch_hira_opclo_open_candidates,
-    fetch_mois_cached_records,
+    fetch_mois_cached_records, prune_old_changelog,
 )
 from load.cdn_json import generate_markers_json
 
@@ -806,10 +806,11 @@ def main():
         log.info(f"  Changes: +{change_stats['new_count']} opened, -{change_stats['closed_count']} closed, ~{change_stats['changed_count']} changed")
         stages.success(
             stage,
-            count=sum(change_stats.values()),
+            count=change_stats["new_count"] + change_stats["closed_count"] + change_stats["changed_count"],
             new_count=change_stats["new_count"],
             closed_count=change_stats["closed_count"],
             changed_count=change_stats["changed_count"],
+            changed_changelog_skipped=bool(change_stats.get("changed_changelog_skipped")),
         )
 
         stage = stages.start("upsert_pharmacies", "정규화 약국 테이블 저장")
@@ -908,6 +909,24 @@ def main():
             notes=f"baseline_date={staff_lookup_stats.get('baseline_date', DEFAULT_STAFF_LOOKUP_BASELINE_DATE)}",
         )
         stages.success(stage, count=6 if nmc_data else 5)
+
+        changelog_retention_days = _parse_int_env("CHANGELOG_RETENTION_DAYS", 90)
+        if changelog_retention_days and changelog_retention_days > 0:
+            prune_stage = stages.start(
+                "prune_changelog",
+                "오래된 인력/정보 변경 로그 정리",
+                retention_days=changelog_retention_days,
+            )
+            try:
+                pruned_rows = prune_old_changelog(client, retention_days=changelog_retention_days)
+                log.info(
+                    f"  Pruned {pruned_rows} aged staff/info changelog rows "
+                    f"(retention={changelog_retention_days}d)"
+                )
+                stages.success(prune_stage, count=pruned_rows)
+            except Exception as prune_err:
+                log.warning(f"  Changelog prune failed (non-critical): {prune_err}")
+                stages.partial(prune_stage, count=0, error=str(prune_err))
 
         status = "partial" if errors else "success"
         sync_metadata = {

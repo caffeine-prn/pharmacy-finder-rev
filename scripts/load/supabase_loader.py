@@ -725,10 +725,21 @@ def fetch_active_pharmacies_for_markers(client, batch_size: int = 1000) -> list[
     return rows
 
 
-def detect_changes(client, new_pharmacies: list[dict]) -> dict:
+DEFAULT_MAX_CHANGELOG_DIFF_ROWS = 2000
+
+
+def detect_changes(
+    client,
+    new_pharmacies: list[dict],
+    max_change_log_rows: int | None = None,
+) -> dict:
     """Compare new data with existing DB to detect opened/closed/changed pharmacies.
-    Returns {new_ids: [...], closed_ids: [...], changed: [...], counts: {...}}
+    Returns {new_count, closed_count, changed_count, changed_changelog_skipped}.
     """
+    if max_change_log_rows is None:
+        raw_cap = os.environ.get("MAX_CHANGELOG_DIFF_ROWS", "").strip()
+        max_change_log_rows = int(raw_cap) if raw_cap else DEFAULT_MAX_CHANGELOG_DIFF_ROWS
+
     # Fetch existing IDs from DB
     existing = {}
     offset = 0
@@ -737,8 +748,8 @@ def detect_changes(client, new_pharmacies: list[dict]) -> dict:
             client.table("pharmacies")
             .select(
                 "id, name, pharmacist_count, herbal_pharmacist_count, "
-                "is_animal_pharmacy, business_status, business_status_code, "
-                "mois_closed_date"
+                "hira_staff_fetched_at, is_animal_pharmacy, business_status, "
+                "business_status_code, mois_closed_date"
             )
             .range(offset, offset + 999)
             .execute()
@@ -770,10 +781,17 @@ def detect_changes(client, new_pharmacies: list[dict]) -> dict:
             continue
         old = active_existing[pid]
         diffs = {}
-        if p.get("pharmacist_count", 0) != (old.get("pharmacist_count") or 0):
-            diffs["pharmacist_count"] = {"old": old.get("pharmacist_count", 0), "new": p.get("pharmacist_count", 0)}
-        if p.get("herbal_pharmacist_count", 0) != (old.get("herbal_pharmacist_count") or 0):
-            diffs["herbal_pharmacist_count"] = {"old": old.get("herbal_pharmacist_count", 0), "new": p.get("herbal_pharmacist_count", 0)}
+        # upsert_pharmacies preserves existing staff counts whenever
+        # hira_staff_fetched_at is set on the DB row; skip false staff diffs.
+        preserve_existing_staff = bool(old.get("hira_staff_fetched_at")) and (
+            not p.get("hira_staff_fetched_at")
+            or str(p.get("hira_staff_fetched_at")) <= str(old.get("hira_staff_fetched_at"))
+        )
+        if not preserve_existing_staff:
+            if p.get("pharmacist_count", 0) != (old.get("pharmacist_count") or 0):
+                diffs["pharmacist_count"] = {"old": old.get("pharmacist_count", 0), "new": p.get("pharmacist_count", 0)}
+            if p.get("herbal_pharmacist_count", 0) != (old.get("herbal_pharmacist_count") or 0):
+                diffs["herbal_pharmacist_count"] = {"old": old.get("herbal_pharmacist_count", 0), "new": p.get("herbal_pharmacist_count", 0)}
         if p.get("is_animal_pharmacy", False) != (old.get("is_animal_pharmacy") or False):
             diffs["is_animal_pharmacy"] = {"old": old.get("is_animal_pharmacy", False), "new": p.get("is_animal_pharmacy", False)}
         if diffs:
@@ -782,7 +800,7 @@ def detect_changes(client, new_pharmacies: list[dict]) -> dict:
     # Build pharmacy name lookup for changelog
     new_by_id = {p["id"]: p.get("name", "") for p in new_pharmacies}
 
-    # Insert changelog entries
+    # Insert changelog entries (always preserve opened/closed; guard mass diff waves)
     changelog_rows = []
     for pid in opened:
         changelog_rows.append({
@@ -798,13 +816,21 @@ def detect_changes(client, new_pharmacies: list[dict]) -> dict:
             "event_type": "closed",
             "details": None,
         })
-    for c in changed:
-        changelog_rows.append({
-            "pharmacy_id": c["id"],
-            "pharmacy_name": c["name"],
-            "event_type": "staff_changed" if any(k in c["diffs"] for k in ("pharmacist_count", "herbal_pharmacist_count")) else "info_changed",
-            "details": c["diffs"],
-        })
+
+    changed_changelog_skipped = len(changed) > max_change_log_rows
+    if changed_changelog_skipped:
+        print(
+            f"  Skipping bulk changelog insert for {len(changed)} changed rows "
+            f"(exceeds cap {max_change_log_rows}); opened/closed rows still recorded"
+        )
+    else:
+        for c in changed:
+            changelog_rows.append({
+                "pharmacy_id": c["id"],
+                "pharmacy_name": c["name"],
+                "event_type": "staff_changed" if any(k in c["diffs"] for k in ("pharmacist_count", "herbal_pharmacist_count")) else "info_changed",
+                "details": c["diffs"],
+            })
 
     if changelog_rows:
         # Batch insert
@@ -817,7 +843,23 @@ def detect_changes(client, new_pharmacies: list[dict]) -> dict:
         "new_count": len(opened),
         "closed_count": len(closed),
         "changed_count": len(changed),
+        "changed_changelog_skipped": changed_changelog_skipped,
     }
+
+
+def prune_old_changelog(client, retention_days: int = 90) -> int:
+    """Delete aged staff_changed/info_changed changelog rows while preserving all opened/closed history."""
+    if retention_days <= 0:
+        return 0
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=retention_days)).isoformat()
+    resp = (
+        client.table("pharmacy_changelog")
+        .delete()
+        .in_("event_type", ["staff_changed", "info_changed"])
+        .lt("detected_at", cutoff)
+        .execute()
+    )
+    return len(resp.data or [])
 
 
 def _is_existing_closed(row: dict) -> bool:

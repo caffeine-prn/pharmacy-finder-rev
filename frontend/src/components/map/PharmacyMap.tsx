@@ -8,6 +8,7 @@ import { supabase } from "@/lib/supabase/client";
 import type { MarkersJSON, MarkerData } from "@/lib/types";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { distanceKm } from "@/lib/geo";
+import { matchesSidoFilter } from "@/lib/sido";
 
 const NEARBY_RADIUS_KM = 3;
 
@@ -92,7 +93,7 @@ export function PharmacyMap() {
       );
     }
     if (filters.sido) {
-      result = result.filter((m) => m.s === filters.sido);
+      result = result.filter((m) => matchesSidoFilter(m.s, m.g, filters.sido));
     }
     if (filters.sigungu) {
       result = result.filter((m) => m.g === filters.sigungu);
