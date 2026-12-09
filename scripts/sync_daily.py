@@ -44,6 +44,7 @@ from load.supabase_loader import (
     fetch_staff_lookup_updates, upsert_staff_lookup_result,
     fetch_active_pharmacies_for_markers,
     fetch_pharmacy_staff_map, fetch_hira_opclo_open_candidates,
+    fetch_mois_cached_records,
 )
 from load.cdn_json import generate_markers_json
 
@@ -370,32 +371,48 @@ def _validate_sync_integrity(
 def _load_mois_or_localdata(api_key: str):
     raw_rows = []
     source_notes = []
-    try:
-        log.info("Step 1: Fetching MOIS pharmacy APIs...")
-        pharmacies, pharmacy_raw = fetch_mois_records(
-            api_key,
-            source="pharmacy",
-            filters={"cond[SALS_STTS_CD::EQ]": "01"},
-        )
-        log.info(f"  MOIS pharmacies (active): {len(pharmacies)}")
-        animals, animal_raw = fetch_mois_records(
-            api_key,
-            source="animal_pharmacy",
-            filters={"cond[SALS_STTS_CD::EQ]": "01"},
-        )
-        log.info(f"  MOIS animal pharmacies (active): {len(animals)}")
-        raw_rows = pharmacy_raw + animal_raw
-        source_notes.append("mois_api")
-        return pharmacies, animals, raw_rows, source_notes
-    except Exception as e:
-        log.warning(f"  MOIS APIs failed, falling back to LOCALDATA ZIPs: {e}")
-        source_notes.append(f"localdata_zip_fallback: {e}")
+    if not _parse_bool_env("MOIS_USE_DB_CACHE", False):
+        try:
+            log.info("Step 1: Fetching MOIS pharmacy APIs...")
+            pharmacies, pharmacy_raw = fetch_mois_records(
+                api_key,
+                source="pharmacy",
+                filters={"cond[SALS_STTS_CD::EQ]": "01"},
+            )
+            log.info(f"  MOIS pharmacies (active): {len(pharmacies)}")
+            animals, animal_raw = fetch_mois_records(
+                api_key,
+                source="animal_pharmacy",
+                filters={"cond[SALS_STTS_CD::EQ]": "01"},
+            )
+            log.info(f"  MOIS animal pharmacies (active): {len(animals)}")
+            raw_rows = pharmacy_raw + animal_raw
+            source_notes.append("mois_api")
+            return pharmacies, animals, raw_rows, source_notes
+        except Exception as e:
+            log.warning(f"  MOIS APIs failed, falling back to LOCALDATA ZIPs: {e}")
+            source_notes.append(f"localdata_zip_fallback: {e}")
 
-    log.info("Step 1 fallback: Downloading LOCALDATA CSVs...")
-    pharmacies = download_and_parse_pharmacy()
-    log.info(f"  Pharmacies (active): {len(pharmacies)}")
-    animals = download_and_parse_animal()
-    log.info(f"  Animal pharmacies (active): {len(animals)}")
+        try:
+            log.info("Step 1 fallback: Downloading LOCALDATA CSVs...")
+            pharmacies = download_and_parse_pharmacy()
+            log.info(f"  Pharmacies (active): {len(pharmacies)}")
+            animals = download_and_parse_animal()
+            log.info(f"  Animal pharmacies (active): {len(animals)}")
+            return pharmacies, animals, raw_rows, source_notes
+        except Exception as e:
+            log.warning(f"  LOCALDATA ZIP fallback failed, falling back to Supabase mois_facility_raw cache: {e}")
+            source_notes.append(f"mois_db_cache_fallback: {e}")
+    else:
+        source_notes.append("mois_db_cache_requested")
+
+    log.info("Step 1 fallback 2: Loading active MOIS records from Supabase mois_facility_raw...")
+    client = get_client()
+    pharmacies, animals = fetch_mois_cached_records(client)
+    if not pharmacies:
+        raise RuntimeError("Supabase mois_facility_raw cache returned 0 active pharmacies")
+    log.info(f"  Cached MOIS pharmacies (active): {len(pharmacies)}")
+    log.info(f"  Cached MOIS animal pharmacies (active): {len(animals)}")
     return pharmacies, animals, raw_rows, source_notes
 
 

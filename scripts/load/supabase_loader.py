@@ -563,6 +563,60 @@ def fetch_hira_opclo_open_candidates(client) -> list[dict]:
     return candidates
 
 
+def fetch_mois_cached_records(client) -> tuple[list[dict], list[dict]]:
+    """Fallback loader reading active MOIS pharmacy/animal records persisted in Supabase."""
+    from sources.mois_api import normalize_mois_record
+
+    active_ids: set[str] = set()
+    offset = 0
+    while True:
+        resp = (
+            client.table("pharmacies")
+            .select("id,business_status,business_status_code,mois_closed_date")
+            .range(offset, offset + 999)
+            .execute()
+        )
+        rows = resp.data or []
+        for row in rows:
+            if not _is_existing_closed(row) and row.get("id"):
+                active_ids.add(row["id"])
+        if len(rows) < 1000:
+            break
+        offset += 1000
+
+    def _load_source(source: str, allowed_ids: set[str] | None = None) -> list[dict]:
+        records: list[dict] = []
+        off = 0
+        while True:
+            resp = (
+                client.table("mois_facility_raw")
+                .select("mng_no,raw")
+                .eq("source", source)
+                .eq("status_code", "01")
+                .order("mng_no")
+                .range(off, off + 999)
+                .execute()
+            )
+            batch = resp.data or []
+            for row in batch:
+                mng_no = row.get("mng_no")
+                if allowed_ids is not None and mng_no not in allowed_ids:
+                    continue
+                raw = row.get("raw")
+                if isinstance(raw, dict):
+                    rec = normalize_mois_record(raw, source=source)
+                    if rec:
+                        records.append(rec)
+            if len(batch) < 1000:
+                break
+            off += 1000
+        return records
+
+    pharmacies = _load_source("pharmacy", allowed_ids=active_ids if active_ids else None)
+    animals = _load_source("animal_pharmacy", allowed_ids=None)
+    return pharmacies, animals
+
+
 def upsert_staff_lookup_result(
     client,
     pharmacy: dict,

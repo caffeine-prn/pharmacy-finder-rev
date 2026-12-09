@@ -235,3 +235,29 @@ def test_workflow_blocks_markers_deploy_on_sync_failure():
     assert "git checkout -- frontend/public/markers.json" in workflow_text
     assert "deploy_needed=false" in workflow_text
     assert "steps.commit_data.outputs.deploy_needed == 'true'" in workflow_text
+
+
+def test_mois_falls_back_to_supabase_cache_when_api_and_zip_fail(monkeypatch):
+    monkeypatch.setenv("MOIS_USE_DB_CACHE", "false")
+    monkeypatch.setattr(
+        sync_daily,
+        "fetch_mois_records",
+        Mock(side_effect=RuntimeError("429 Too Many Requests")),
+    )
+    monkeypatch.setattr(
+        sync_daily,
+        "download_and_parse_pharmacy",
+        Mock(side_effect=RuntimeError("Download failed: HTTP 000")),
+    )
+    monkeypatch.setattr(sync_daily, "get_client", Mock(return_value=Mock()))
+    monkeypatch.setattr(
+        sync_daily,
+        "fetch_mois_cached_records",
+        Mock(return_value=(_sample_localdata(), [])),
+    )
+
+    pharmacies, animals, raw_rows, notes = sync_daily._load_mois_or_localdata("test-key")
+    assert len(pharmacies) == 2
+    assert animals == []
+    assert raw_rows == []
+    assert any("mois_db_cache_fallback" in n for n in notes)
