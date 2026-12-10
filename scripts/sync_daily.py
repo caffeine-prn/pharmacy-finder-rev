@@ -8,6 +8,7 @@ from datetime import date, datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from utils.logger import setup_logger
+from utils.redaction import redact_secrets
 from sources.localdata import download_and_parse_pharmacy, download_and_parse_animal
 from sources.mois_api import fetch_mois_records
 from sources.hira_pharmacy import (
@@ -408,8 +409,9 @@ def _load_mois_or_localdata(api_key: str):
             source_notes.append("mois_api")
             return pharmacies, animals, raw_rows, source_notes
         except Exception as e:
-            log.warning(f"  MOIS APIs failed, falling back to LOCALDATA ZIPs: {e}")
-            source_notes.append(f"localdata_zip_fallback: {e}")
+            safe_err = redact_secrets(str(e))
+            log.warning(f"  MOIS APIs failed, falling back to LOCALDATA ZIPs: {safe_err}")
+            source_notes.append(f"localdata_zip_fallback: {safe_err}")
 
         try:
             log.info("Step 1 fallback: Downloading LOCALDATA CSVs...")
@@ -419,8 +421,9 @@ def _load_mois_or_localdata(api_key: str):
             log.info(f"  Animal pharmacies (active): {len(animals)}")
             return pharmacies, animals, raw_rows, source_notes
         except Exception as e:
-            log.warning(f"  LOCALDATA ZIP fallback failed, falling back to Supabase mois_facility_raw cache: {e}")
-            source_notes.append(f"mois_db_cache_fallback: {e}")
+            safe_err = redact_secrets(str(e))
+            log.warning(f"  LOCALDATA ZIP fallback failed, falling back to R2/DB mois_facility_raw cache: {safe_err}")
+            source_notes.append(f"mois_db_cache_fallback: {safe_err}")
     else:
         source_notes.append("mois_db_cache_requested")
 

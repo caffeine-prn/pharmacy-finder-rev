@@ -6,6 +6,7 @@ fallback; this module is the preferred source for freshness-sensitive syncs.
 """
 from __future__ import annotations
 
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -13,6 +14,7 @@ from typing import Any
 from urllib.parse import unquote
 
 import requests
+from utils.redaction import redact_secrets
 
 PHARMACY_URL = "https://apis.data.go.kr/1741000/pharmacies/info"
 ANIMAL_PHARMACY_URL = "https://apis.data.go.kr/1741000/animal_pharmacies/info"
@@ -131,8 +133,12 @@ def fetch_mois_records(
     service_key = unquote(api_key)
     normalized: list[dict] = []
     raw_source_rows: list[dict] = []
+    rate_limit_lock = threading.Lock()
+    rate_limit_hits = 0
+    max_429_retries_per_page = min(max_retries, 3)
 
     def fetch_page(page: int) -> tuple[int, list[dict], int]:
+        nonlocal rate_limit_hits
         params = {
             "serviceKey": service_key,
             "pageNo": page,
@@ -143,26 +149,35 @@ def fetch_mois_records(
             params.update(filters)
 
         for attempt in range(max_retries):
+            with rate_limit_lock:
+                if rate_limit_hits >= 4:
+                    raise RuntimeError(f"MOIS {api_source} rate-limited (429): daily quota exhausted")
             try:
                 if delay and page > 1:
                     time.sleep(delay)
                 resp = requests.get(url, params=params, timeout=120)
                 if resp.status_code == 429:
+                    with rate_limit_lock:
+                        rate_limit_hits += 1
+                        hits = rate_limit_hits
+                    if attempt >= max_429_retries_per_page - 1 or hits >= 4:
+                        raise RuntimeError(f"MOIS {api_source} page {page} rate-limited (HTTP 429)")
                     retry_after = resp.headers.get("Retry-After")
-                    wait = float(retry_after) if retry_after and retry_after.isdigit() else min(60.0, 5.0 * (2 ** attempt))
-                    if attempt == max_retries - 1:
-                        resp.raise_for_status()
-                    print(f"  MOIS {api_source} page {page} got 429, backing off {wait:.1f}s (attempt {attempt + 1}/{max_retries})", flush=True)
+                    wait = min(30.0, float(retry_after)) if retry_after and retry_after.isdigit() else min(20.0, 5.0 * (2 ** attempt))
+                    print(f"  MOIS {api_source} page {page} got 429, backing off {wait:.1f}s (attempt {attempt + 1}/{max_429_retries_per_page})", flush=True)
                     time.sleep(wait)
                     continue
                 resp.raise_for_status()
                 rows, total_count = parse_mois_response(resp.json())
                 return page, rows, total_count
             except Exception as exc:
+                safe_exc = redact_secrets(str(exc))
+                if "rate-limited (429)" in safe_exc or "rate-limited (HTTP 429)" in safe_exc:
+                    raise RuntimeError(safe_exc) from None
                 if attempt == max_retries - 1:
-                    raise
-                wait = min(60.0, 5.0 * (2 ** attempt))
-                print(f"  MOIS {api_source} page {page} attempt {attempt + 1} failed: {exc}, retrying in {wait:.1f}s...", flush=True)
+                    raise RuntimeError(safe_exc) from None
+                wait = min(30.0, 5.0 * (2 ** attempt))
+                print(f"  MOIS {api_source} page {page} attempt {attempt + 1} failed: {safe_exc}, retrying in {wait:.1f}s...", flush=True)
                 time.sleep(wait)
         raise RuntimeError("unreachable MOIS retry state")
 

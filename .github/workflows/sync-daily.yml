@@ -85,14 +85,14 @@ jobs:
           set +e
           python scripts/audit_missing_ykiho.py \
             --mode name-search \
-            --limit 25 \
+            --limit 10 \
             --rotating \
             --apply \
             --refresh-markers \
             --delay 0.5 \
             --max-workers 1 \
-            --timeout 45 \
-            --max-retries 2 \
+            --timeout 25 \
+            --max-retries 1 \
             --json /tmp/missing-ykiho-audit.json \
             2>&1 | tee -a /tmp/sync-daily.log
           status=${PIPESTATUS[0]}

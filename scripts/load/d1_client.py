@@ -662,12 +662,13 @@ def d1_upsert_staff_lookup_result(
 
 def d1_update_freshness(client: D1Client, source: str, data_date: str, record_count: int, notes: str = ""):
     now = datetime.now(timezone.utc).isoformat()
+    safe_notes = redact_secrets(notes or "")
     client.execute(
         "INSERT INTO data_freshness (source, last_sync, data_date, record_count, notes) "
         "VALUES (?, ?, ?, ?, ?) "
         "ON CONFLICT(source) DO UPDATE SET last_sync=excluded.last_sync, data_date=excluded.data_date, "
         "record_count=excluded.record_count, notes=excluded.notes",
-        [source, now, data_date, record_count, notes],
+        [source, now, data_date, record_count, safe_notes],
     )
 
 

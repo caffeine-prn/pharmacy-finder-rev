@@ -234,3 +234,18 @@ def test_audit_missing_ykiho_deterministic_rotation_covers_all_remainder():
         sl = audit_missing_ykiho._select_deterministic_audit_slice(rows, limit=10, rotating=True, today=base + timedelta(days=d))
         covered.update(r["id"] for r in sl)
     assert len(covered) == 40
+
+
+def test_update_freshness_redacts_service_key():
+    client = _FakeD1Client()
+    supabase_loader.update_freshness(
+        client,
+        "mois_pharmacy_api",
+        "2026-12-10",
+        100,
+        notes="429 for https://apis.data.go.kr/1741000/pharmacies/info?serviceKey=SECRET123&pageNo=1",
+    )
+    sql, params = client.executed[-1]
+    assert "INSERT INTO data_freshness" in sql
+    assert "SECRET123" not in params[4]
+    assert "serviceKey=[REDACTED]" in params[4]

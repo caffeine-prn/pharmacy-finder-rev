@@ -778,14 +778,15 @@ def upsert_staff_lookup_result(
 
 
 def update_freshness(client, source: str, data_date: str, record_count: int, notes: str = ""):
+    safe_notes = redact_secrets(notes or "")
     if isinstance(client, D1Client):
-        return d1_update_freshness(client, source, data_date, record_count, notes=notes)
+        return d1_update_freshness(client, source, data_date, record_count, notes=safe_notes)
     client.table("data_freshness").upsert({
         "source": source,
         "last_sync": datetime.now(timezone.utc).isoformat(),
         "data_date": data_date,
         "record_count": record_count,
-        "notes": notes,
+        "notes": safe_notes,
     }, on_conflict="source").execute()
 
 
