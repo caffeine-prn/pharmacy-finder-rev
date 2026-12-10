@@ -129,7 +129,7 @@ export async function GET(request: NextRequest) {
                 is_cross_employed, has_ykiho
          FROM pharmacies
          WHERE ${whereSql}
-         ORDER BY (${sortField} IS NULL) ASC, ${sortField} ${directionSql}
+         ORDER BY (${sortField} IS NULL) ASC, ${sortField} ${directionSql}, id ASC
          LIMIT ? OFFSET ?`,
         [...params, pageSize, offset]
       ),

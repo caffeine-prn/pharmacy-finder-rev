@@ -7,6 +7,7 @@ from load.d1_client import (
     D1Client,
     d1_detect_changes,
     d1_fetch_active_pharmacies_for_markers,
+    d1_fetch_existing_hira_candidates,
     d1_fetch_hira_opclo_open_candidates,
     d1_fetch_mois_cached_records,
     d1_fetch_pharmacy_staff_map,
@@ -565,6 +566,45 @@ def fetch_pharmacy_staff_map(client) -> dict[str, dict]:
         pass
 
     return staff_map
+
+
+def fetch_existing_hira_candidates(client) -> list[dict]:
+    """Load already-matched HIRA pharmacies from DB sorted deterministically by id."""
+    if isinstance(client, D1Client):
+        return d1_fetch_existing_hira_candidates(client)
+    candidates = []
+    offset = 0
+    while True:
+        resp = (
+            client.table("pharmacies")
+            .select("id,ykiho,name,sido,sigungu,address,road_address,phone,hira_open_date,open_date,longitude,latitude")
+            .not_.is_("ykiho", "null")
+            .order("id")
+            .range(offset, offset + 999)
+            .execute()
+        )
+        rows = resp.data or []
+        for r in rows:
+            yk = (r.get("ykiho") or "").strip()
+            if not yk:
+                continue
+            candidates.append({
+                "ykiho": yk,
+                "name": (r.get("name") or "").strip(),
+                "category": "약국",
+                "sido": (r.get("sido") or "").strip(),
+                "sigungu": (r.get("sigungu") or "").strip(),
+                "address": (r.get("road_address") or r.get("address") or "").strip(),
+                "phone": (r.get("phone") or "").strip(),
+                "open_date": (r.get("hira_open_date") or r.get("open_date") or "").replace("-", "").strip(),
+                "longitude": r.get("longitude"),
+                "latitude": r.get("latitude"),
+                "source": "db_existing",
+            })
+        if len(rows) < 1000:
+            break
+        offset += 1000
+    return candidates
 
 
 def fetch_hira_opclo_open_candidates(client) -> list[dict]:

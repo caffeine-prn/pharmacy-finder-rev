@@ -2,7 +2,7 @@ name: Daily HIRA Staff Lookup
 
 on:
   schedule:
-    - cron: '0 17 * * *'  # KST 02:00
+    - cron: '17 17 * * *'  # KST 02:17 (off :00 spike)
   workflow_dispatch:
     inputs:
       limit:

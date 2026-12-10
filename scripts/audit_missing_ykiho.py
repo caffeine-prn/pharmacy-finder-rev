@@ -13,7 +13,7 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -166,7 +166,38 @@ def _patch_payload(local: dict, matched: dict) -> dict:
     return payload
 
 
-def _active_missing_ykiho(limit: int | None) -> list[dict]:
+def _select_deterministic_audit_slice(
+    rows: list[dict],
+    limit: int | None,
+    *,
+    rotating: bool = False,
+    today: date | None = None,
+) -> list[dict]:
+    """Sort missing-ykiho rows deterministically (newest license date first, id ASC tie-break)
+    and optionally split between newest rows and a rotating slice over the remainder.
+    """
+    ordered_newest = sorted(rows, key=lambda r: str(r.get("id") or ""))
+    ordered_newest.sort(key=lambda r: str(r.get("mois_license_date") or ""), reverse=True)
+
+    if not limit or len(ordered_newest) <= limit:
+        return ordered_newest
+    if not rotating:
+        return ordered_newest[:limit]
+
+    newest_quota = limit // 2
+    newest_part = ordered_newest[:newest_quota]
+    remainder = sorted(ordered_newest[newest_quota:], key=lambda r: str(r.get("id") or ""))
+    rotate_quota = limit - len(newest_part)
+    if not remainder or rotate_quota <= 0:
+        return newest_part
+
+    day_num = (today or datetime.now(timezone.utc).date()).toordinal()
+    start = (day_num * rotate_quota) % len(remainder)
+    rotated = (remainder[start:] + remainder[:start])[:rotate_quota]
+    return newest_part + rotated
+
+
+def _active_missing_ykiho(limit: int | None, *, rotating: bool = False) -> list[dict]:
     if is_d1_enabled():
         client = D1Client()
         rows = client.query(
@@ -175,10 +206,10 @@ def _active_missing_ykiho(limit: int | None) -> list[dict]:
             "business_status_code, longitude, latitude "
             "FROM pharmacies "
             "WHERE has_ykiho = 0 AND business_status_code = '01' AND mois_closed_date IS NULL "
-            "ORDER BY (mois_license_date IS NULL) ASC, mois_license_date DESC, name ASC"
+            "ORDER BY (mois_license_date IS NULL) ASC, mois_license_date DESC, id ASC"
         )
         rows = [_normalize_bool_fields(r) for r in rows]
-        return rows[:limit] if limit else rows
+        return _select_deterministic_audit_slice(rows, limit, rotating=rotating)
     rows = _db_fetch_all(
         "pharmacies",
         {
@@ -189,11 +220,11 @@ def _active_missing_ykiho(limit: int | None) -> list[dict]:
             ),
             "has_ykiho": "eq.false",
             "business_status_code": "eq.01",
-            "order": "mois_license_date.desc.nullslast,name.asc",
+            "order": "mois_license_date.desc.nullslast,id.asc",
         },
     )
     rows = [row for row in rows if not row.get("mois_closed_date")]
-    return rows[:limit] if limit else rows
+    return _select_deterministic_audit_slice(rows, limit, rotating=rotating)
 
 
 def _existing_ykihos(ykihos: set[str]) -> dict[str, dict]:
@@ -251,6 +282,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true", help="Patch strong matches into Supabase")
     parser.add_argument("--limit", type=int, default=None, help="Limit pharmacies audited")
+    parser.add_argument("--rotating", action="store_true", help="Split limit between newest rows and a rotating deterministic slice by id")
     parser.add_argument("--delay", type=float, default=DEFAULT_HIRA_DELAY_SECONDS, help="Delay between HIRA requests")
     parser.add_argument("--max-workers", type=int, default=DEFAULT_HIRA_MAX_WORKERS, help="Concurrent HIRA workers (default: 1 sequential)")
     parser.add_argument("--max-retries", type=int, default=DEFAULT_HIRA_MAX_RETRIES, help="Max HIRA request attempts per page/query")
@@ -268,7 +300,7 @@ def main() -> int:
     _load_env_file(ROOT / "frontend/.env.production.local")
     api_key = _env("DRUG_API_KEY")
 
-    pharmacies = _active_missing_ykiho(args.limit)
+    pharmacies = _active_missing_ykiho(args.limit, rotating=args.rotating)
     results = []
     strong = []
     errors = []

@@ -141,6 +141,79 @@ def _normalize_bool_fields(row: dict) -> dict:
     return row
 
 
+PHARMACY_COMPARE_COLS = (
+    "ykiho", "name", "sido", "sigungu", "address", "road_address", "phone",
+    "open_date", "mois_license_date", "mois_closed_date",
+    "mois_detail_status_code", "mois_detail_status_name", "mois_data_updated_at",
+    "hira_open_date", "hira_last_event_type", "hira_last_event_date",
+    "longitude", "latitude", "business_status", "business_status_code",
+    "has_ykiho", "is_animal_pharmacy", "is_herbal_pharmacy", "is_cross_employed",
+    "pharmacist_count", "herbal_pharmacist_count",
+    "hira_staff_fetched_at", "hira_staff_total_count",
+    "hours_mon", "hours_tue", "hours_wed", "hours_thu",
+    "hours_fri", "hours_sat", "hours_sun", "hours_hol",
+    "localdata_id", "nmc_id", "source",
+)
+_BOOL_COLS = frozenset({"has_ykiho", "is_animal_pharmacy", "is_herbal_pharmacy", "is_cross_employed"})
+_INT_COLS = frozenset({"pharmacist_count", "herbal_pharmacist_count", "hira_staff_total_count"})
+_FLOAT_COLS = frozenset({"longitude", "latitude"})
+
+
+def _norm_compare_val(col: str, val):
+    if col in _BOOL_COLS:
+        return bool(val)
+    if col in _INT_COLS:
+        if val is None or val == "":
+            return None if col == "hira_staff_total_count" else 0
+        return int(val)
+    if col in _FLOAT_COLS:
+        if val is None or val == "":
+            return None
+        return round(float(val), 6)
+    if val is None:
+        return ""
+    return str(val).strip()
+
+
+def _pharmacy_row_changed(incoming: dict, existing: dict | None) -> bool:
+    """Return True if row is new or any data column (excluding updated_at) differs."""
+    if existing is None:
+        return True
+    for col in PHARMACY_COMPARE_COLS:
+        if _norm_compare_val(col, incoming.get(col)) != _norm_compare_val(col, existing.get(col)):
+            return True
+    return False
+
+
+def d1_fetch_existing_hira_candidates(client: D1Client) -> list[dict]:
+    """Load already-matched HIRA pharmacies from D1 sorted deterministically by id."""
+    rows = client.query(
+        "SELECT id, ykiho, name, sido, sigungu, address, road_address, phone, "
+        "hira_open_date, open_date, longitude, latitude "
+        "FROM pharmacies WHERE ykiho IS NOT NULL ORDER BY id ASC"
+    )
+    candidates = []
+    for r in rows:
+        yk = (r.get("ykiho") or "").strip()
+        if not yk:
+            continue
+        open_date = (r.get("hira_open_date") or r.get("open_date") or "").replace("-", "").strip()
+        candidates.append({
+            "ykiho": yk,
+            "name": (r.get("name") or "").strip(),
+            "category": "약국",
+            "sido": (r.get("sido") or "").strip(),
+            "sigungu": (r.get("sigungu") or "").strip(),
+            "address": (r.get("road_address") or r.get("address") or "").strip(),
+            "phone": (r.get("phone") or "").strip(),
+            "open_date": open_date,
+            "longitude": r.get("longitude"),
+            "latitude": r.get("latitude"),
+            "source": "d1_existing",
+        })
+    return candidates
+
+
 def d1_upsert_pharmacies(client: D1Client, pharmacies: list[dict], batch_size: int = 25) -> int:
     now = datetime.now(timezone.utc).isoformat()
     rows = []
@@ -189,12 +262,10 @@ def d1_upsert_pharmacies(client: D1Client, pharmacies: list[dict], batch_size: i
             "updated_at": now,
         })
 
-    existing_rows = client.query(
-        "SELECT id, ykiho, pharmacist_count, herbal_pharmacist_count, "
-        "is_herbal_pharmacy, is_cross_employed, hira_staff_fetched_at, hira_staff_total_count "
-        "FROM pharmacies WHERE ykiho IS NOT NULL"
-    )
-    existing_by_ykiho = {r["ykiho"]: r for r in existing_rows if r.get("ykiho") and r.get("id")}
+    select_cols = ", ".join(["id", *PHARMACY_COMPARE_COLS])
+    existing_all = client.query(f"SELECT {select_cols} FROM pharmacies ORDER BY id ASC")
+    existing_by_id = {r["id"]: r for r in existing_all if r.get("id")}
+    existing_by_ykiho = {r["ykiho"]: r for r in existing_all if r.get("ykiho") and r.get("id")}
 
     for row in rows:
         existing = existing_by_ykiho.get(row.get("ykiho"))
@@ -242,17 +313,23 @@ def d1_upsert_pharmacies(client: D1Client, pharmacies: list[dict], batch_size: i
         seen_ykiho.add(yk)
 
     deduped = {r["id"]: r for r in rows if r.get("id")}
-    rows = list(deduped.values())
+    all_rows = [deduped[pid] for pid in sorted(deduped.keys())]
+    changed_rows = [
+        r for r in all_rows
+        if _pharmacy_row_changed(r, existing_by_id.get(r["id"]))
+    ]
 
-    cols = list(rows[0].keys()) if rows else []
-    if not cols:
-        return 0
+    if not changed_rows:
+        print(f"  D1 diff upsert: 0 changed/new rows (skipped {len(all_rows)} unchanged)")
+        return len(all_rows)
+
+    cols = list(changed_rows[0].keys())
     col_list = ", ".join(cols)
     update_cols = ", ".join(f"{c} = excluded.{c}" for c in cols if c != "id")
 
     statements = []
-    for i in range(0, len(rows), batch_size):
-        chunk = rows[i:i + batch_size]
+    for i in range(0, len(changed_rows), batch_size):
+        chunk = changed_rows[i:i + batch_size]
         vals = [
             "(" + ", ".join(_sql_lit(r.get(c)) for c in cols) + ")"
             for r in chunk
@@ -264,8 +341,9 @@ def d1_upsert_pharmacies(client: D1Client, pharmacies: list[dict], batch_size: i
         )
 
     client.execute_statements(statements)
-    print(f"  Upserted {len(rows)}/{len(rows)} pharmacies to D1")
-    return len(rows)
+    skipped = len(all_rows) - len(changed_rows)
+    print(f"  D1 diff upsert: wrote {len(changed_rows)} changed/new rows (skipped {skipped} unchanged out of {len(all_rows)})")
+    return len(all_rows)
 
 
 def d1_upsert_staff(
@@ -598,7 +676,7 @@ def d1_fetch_active_pharmacies_for_markers(client: D1Client) -> list[dict]:
         "SELECT id, name, longitude, latitude, is_herbal_pharmacy, is_animal_pharmacy, "
         "is_cross_employed, has_ykiho, sido, sigungu, phone, mois_license_date, "
         "hira_open_date, open_date, mois_closed_date, business_status "
-        "FROM pharmacies"
+        "FROM pharmacies ORDER BY sido ASC, sigungu ASC, name ASC, id ASC"
     )
     return [_normalize_bool_fields(r) for r in rows]
 

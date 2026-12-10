@@ -17,8 +17,10 @@ from sources.hira_pharmacy import (
     DEFAULT_HIRA_TIMEOUT_SECONDS,
     fetch_all_hira_pharmacies,
     fetch_hira_opclo_events,
+    fetch_hira_region_slice,
     load_hira_snapshot_csv,
     opclo_events_as_hira_candidates,
+    select_rolling_region_units,
 )
 from sources.nmc_pharmacy import fetch_all_nmc_pharmacies
 from sources.hira_staff import (
@@ -43,6 +45,7 @@ from load.supabase_loader import (
     upsert_hira_opclo_raw, fetch_staff_lookup_candidates,
     fetch_staff_lookup_updates, upsert_staff_lookup_result,
     fetch_active_pharmacies_for_markers,
+    fetch_existing_hira_candidates,
     fetch_pharmacy_staff_map, fetch_hira_opclo_open_candidates,
     fetch_mois_cached_records, prune_old_changelog,
 )
@@ -473,17 +476,23 @@ def main():
     min_herbal_pharmacies = _parse_int_env("MIN_HERBAL_PHARMACIES", DEFAULT_MIN_HERBAL_PHARMACIES) or DEFAULT_MIN_HERBAL_PHARMACIES
     allow_hira_snapshot_fallback = _parse_bool_env("HIRA_ALLOW_SNAPSHOT_FALLBACK", False)
     skip_hira_api_for_snapshot = allow_hira_snapshot_fallback and _parse_bool_env("HIRA_SKIP_API_FOR_SNAPSHOT", False)
+    hira_sync_mode = os.environ.get("HIRA_SYNC_MODE", "").strip().lower()
+    if hira_sync_mode not in ("rolling", "full"):
+        hira_sync_mode = "full"
+    hira_rolling_cycle_days = _parse_int_env("HIRA_ROLLING_CYCLE_DAYS", 14) or 14
     hira_fetch_by_sido = _parse_bool_env("HIRA_FETCH_BY_SIDO", True)
     hira_max_workers = _parse_int_env("HIRA_MAX_WORKERS", DEFAULT_HIRA_MAX_WORKERS) or DEFAULT_HIRA_MAX_WORKERS
-    hira_max_retries = _parse_int_env("HIRA_MAX_RETRIES", 2 if allow_hira_snapshot_fallback else DEFAULT_HIRA_MAX_RETRIES) or 2
+    hira_max_retries = _parse_int_env("HIRA_MAX_RETRIES", 2 if (allow_hira_snapshot_fallback or hira_sync_mode == "rolling") else DEFAULT_HIRA_MAX_RETRIES) or 2
     hira_delay = _parse_float_env("HIRA_DELAY_SECONDS", DEFAULT_HIRA_DELAY_SECONDS)
     hira_timeout = _parse_float_env("HIRA_TIMEOUT_SECONDS", DEFAULT_HIRA_TIMEOUT_SECONDS)
     used_hira_snapshot_fallback = False
+    rolling_meta: dict = {}
 
-    log.info("Step 2: Fetching HIRA pharmacy API...")
+    log.info(f"Step 2: Fetching HIRA pharmacy API (mode={hira_sync_mode})...")
     stage = stages.start(
         "hira_pharmacy",
         "HIRA 약국 기본목록 수집",
+        mode=hira_sync_mode,
         by_sido=hira_fetch_by_sido,
         max_workers=hira_max_workers,
         max_retries=hira_max_retries,
@@ -495,6 +504,38 @@ def main():
         log.info("  Skipping HIRA primary API (HIRA_SKIP_API_FOR_SNAPSHOT=true); using quarterly snapshot")
         hira_pharmacies = []
         stages.success(stage, count=0, skipped_for_snapshot=True)
+    elif hira_sync_mode == "rolling":
+        cycle_day, rolling_regions = select_rolling_region_units(today_date, cycle_days=hira_rolling_cycle_days)
+        region_labels = [r[1] for r in rolling_regions]
+        log.info(
+            f"  HIRA 14-day rolling refresh day {cycle_day + 1}/{hira_rolling_cycle_days}: "
+            f"{len(rolling_regions)} regions ({', '.join(region_labels)})"
+        )
+        raw_hira_pharmacies, succeeded_regions, failed_regions = fetch_hira_region_slice(
+            api_key,
+            rolling_regions,
+            delay=hira_delay,
+            max_retries=hira_max_retries,
+            timeout=hira_timeout,
+        )
+        hira_pharmacies = _dedupe_hira_candidates(raw_hira_pharmacies)
+        rolling_meta = {
+            "cycle_day": cycle_day + 1,
+            "cycle_days": hira_rolling_cycle_days,
+            "target_regions": region_labels,
+            "succeeded_regions": succeeded_regions,
+            "failed_regions": failed_regions,
+        }
+        if failed_regions:
+            errors.append(f"HIRA rolling partial ({len(failed_regions)}/{len(rolling_regions)} failed): {failed_regions[0]}")
+            stages.partial(
+                stage,
+                count=len(hira_pharmacies),
+                error=f"{len(failed_regions)}/{len(rolling_regions)} regions failed",
+                **rolling_meta,
+            )
+        else:
+            stages.success(stage, count=len(hira_pharmacies), **rolling_meta)
     else:
         try:
             raw_hira_pharmacies = fetch_all_hira_pharmacies(
@@ -521,8 +562,8 @@ def main():
             errors.append(f"HIRA: {e}")
             stages.failed(stage, e)
 
-    # Guard immediately if HIRA primary list failed and snapshot fallback is not explicitly requested
-    if len(hira_pharmacies) < min_hira_pharmacies and not allow_hira_snapshot_fallback:
+    # Guard immediately in full mode if HIRA primary list failed and snapshot fallback is not requested
+    if hira_sync_mode != "rolling" and len(hira_pharmacies) < min_hira_pharmacies and not allow_hira_snapshot_fallback:
         guard_msg = (
             f"Sync aborted before DB/markers write: HIRA pharmacy list incomplete "
             f"({len(hira_pharmacies)} < {min_hira_pharmacies}). Existing DB and markers.json preserved."
@@ -607,28 +648,45 @@ def main():
         stages.failed(stage, e)
         return 1
 
-    if len(hira_pharmacies) < min_hira_pharmacies and allow_hira_snapshot_fallback:
-        stage = stages.start("hira_snapshot_fallback", "HIRA 스냅샷 복구 후보 로드")
+    if hira_sync_mode == "rolling" or (len(hira_pharmacies) < min_hira_pharmacies and allow_hira_snapshot_fallback):
+        stage_label = "HIRA 기준선(분기파일+DB+개폐업) 병합" if hira_sync_mode == "rolling" else "HIRA 스냅샷 복구 후보 로드"
+        stage = stages.start("hira_baseline_merge", stage_label)
         snapshot_csv_path = os.environ.get("HIRA_SNAPSHOT_CSV_PATH", "").strip()
         if not snapshot_csv_path and os.path.exists(DEFAULT_HIRA_SNAPSHOT_CSV_PATH):
             snapshot_csv_path = DEFAULT_HIRA_SNAPSHOT_CSV_PATH
         snapshot_rows = load_hira_snapshot_csv(snapshot_csv_path) if snapshot_csv_path and os.path.exists(snapshot_csv_path) else []
         db_opclo_candidates = fetch_hira_opclo_open_candidates(client)
+        db_existing_candidates = fetch_existing_hira_candidates(client) if hira_sync_mode == "rolling" else []
+        # Precedence: live rolling slice > live opclo > quarterly CSV > DB opclo > existing DB ykiho
         hira_pharmacies_for_match = _dedupe_hira_candidates(
-            hira_pharmacies + hira_pharmacies_for_match + db_opclo_candidates + snapshot_rows
+            hira_pharmacies + hira_pharmacies_for_match + snapshot_rows + db_opclo_candidates + db_existing_candidates
         )
-        used_hira_snapshot_fallback = True
-        source_notes.append(f"hira_snapshot_fallback(csv={len(snapshot_rows)},db_opclo={len(db_opclo_candidates)})")
-        log.warning(
-            "  Using HIRA snapshot fallback for recovery: "
-            f"csv={len(snapshot_rows)}, db_opclo={len(db_opclo_candidates)}, "
-            f"merged_candidates={len(hira_pharmacies_for_match)}"
-        )
+        used_hira_snapshot_fallback = hira_sync_mode != "rolling"
+        if hira_sync_mode == "rolling":
+            source_notes.append(
+                f"hira_rolling(day={rolling_meta.get('cycle_day')}/{rolling_meta.get('cycle_days')},"
+                f"live={len(hira_pharmacies)},csv={len(snapshot_rows)},db_existing={len(db_existing_candidates)})"
+            )
+            log.info(
+                "  Merged HIRA rolling baseline: "
+                f"live_slice={len(hira_pharmacies)}, csv={len(snapshot_rows)}, "
+                f"db_opclo={len(db_opclo_candidates)}, db_existing={len(db_existing_candidates)}, "
+                f"merged_unique={len(hira_pharmacies_for_match)}"
+            )
+        else:
+            source_notes.append(f"hira_snapshot_fallback(csv={len(snapshot_rows)},db_opclo={len(db_opclo_candidates)})")
+            log.warning(
+                "  Using HIRA snapshot fallback for recovery: "
+                f"csv={len(snapshot_rows)}, db_opclo={len(db_opclo_candidates)}, "
+                f"merged_candidates={len(hira_pharmacies_for_match)}"
+            )
         stages.success(
             stage,
             count=len(hira_pharmacies_for_match),
+            live_slice_rows=len(hira_pharmacies),
             csv_rows=len(snapshot_rows),
             db_opclo_rows=len(db_opclo_candidates),
+            db_existing_rows=len(db_existing_candidates),
         )
 
     # Step 3: NMC API
@@ -884,12 +942,20 @@ def main():
         stage = stages.start("update_freshness", "데이터 소스 신선도 기록")
         update_freshness(client, "mois_pharmacy_api", today, len(localdata_pharmacies),
                          notes="; ".join(source_notes))
+        hira_freshness_note = ""
+        if hira_sync_mode == "rolling":
+            hira_freshness_note = (
+                f"rolling day {rolling_meta.get('cycle_day')}/{rolling_meta.get('cycle_days')} "
+                f"({len(rolling_meta.get('succeeded_regions', []))}/{len(rolling_meta.get('target_regions', []))} live)"
+            )
+        elif used_hira_snapshot_fallback:
+            hira_freshness_note = "snapshot_fallback"
         update_freshness(
             client,
             "hira_pharmacy",
             today,
-            len(hira_pharmacies_for_match) if used_hira_snapshot_fallback else len(hira_pharmacies),
-            notes="snapshot_fallback" if used_hira_snapshot_fallback else "",
+            len(hira_pharmacies_for_match) if (hira_sync_mode == "rolling" or used_hira_snapshot_fallback) else len(hira_pharmacies),
+            notes=hira_freshness_note,
         )
         update_freshness(
             client,
@@ -932,6 +998,8 @@ def main():
         status = "partial" if errors else "success"
         sync_metadata = {
             "source_notes": source_notes,
+            "hira_sync_mode": hira_sync_mode,
+            "hira_rolling": rolling_meta or None,
             "mois_raw_rows": len(mois_raw_rows),
             "hira_opclo_rows": len(hira_opclo_events),
             "hira_baseline_date": hira_baseline_date.isoformat(),

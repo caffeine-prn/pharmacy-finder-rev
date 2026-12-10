@@ -322,6 +322,101 @@ def fetch_hira_pharmacies_by_name(
     return items
 
 
+def get_hira_region_units() -> list[tuple[str, str, str | None]]:
+    """Return all 86 HIRA regional fetch units sorted deterministically by (sido_cd, sggu_cd)."""
+    targets: list[tuple[str, str, str | None]] = []
+    for sido_cd, sido_name in HIRA_SIDO_CODES:
+        split_sggus = HIRA_SPLIT_SGGU_CODES.get(sido_cd)
+        if split_sggus:
+            for sggu_cd in split_sggus:
+                targets.append((sido_cd, f"{sido_name}/{sggu_cd}", sggu_cd))
+        else:
+            targets.append((sido_cd, sido_name, None))
+    targets.sort(key=lambda item: (item[0], item[2] or ""))
+    return targets
+
+
+def select_rolling_region_units(
+    today: date,
+    cycle_days: int = 14,
+) -> tuple[int, list[tuple[str, str, str | None]]]:
+    """Deterministically select today's slice of HIRA regions so all 86 units rotate in `cycle_days`."""
+    units = get_hira_region_units()
+    days = max(1, cycle_days)
+    cycle_day = today.toordinal() % days
+    base, rem = divmod(len(units), days)
+    start = cycle_day * base + min(cycle_day, rem)
+    end = start + base + (1 if cycle_day < rem else 0)
+    return cycle_day, units[start:end]
+
+
+def fetch_hira_region_slice(
+    api_key: str,
+    regions: list[tuple[str, str, str | None]],
+    *,
+    page_size: int = 2500,
+    delay: float = DEFAULT_HIRA_DELAY_SECONDS,
+    max_retries: int = DEFAULT_HIRA_MAX_RETRIES,
+    timeout: float = DEFAULT_HIRA_TIMEOUT_SECONDS,
+) -> tuple[list[dict], list[str], list[str]]:
+    """Fetch a subset of HIRA regions fault-tolerantly so one congested region never aborts the rest."""
+    encoded_key = urllib.parse.quote(api_key, safe="")
+    region_page_size = max(page_size, 2500)
+    deduped: dict[str, dict] = {}
+    succeeded: list[str] = []
+    failed: list[str] = []
+
+    for idx, (sido_cd, region_label, sggu_cd) in enumerate(regions, start=1):
+        if idx > 1 and delay:
+            time.sleep(delay)
+        try:
+            items, total_count = _fetch_hira_page(
+                PHARMACY_BASE_URL,
+                encoded_key,
+                1,
+                region_page_size,
+                max_retries,
+                timeout=timeout,
+                sido_cd=sido_cd,
+                sggu_cd=sggu_cd,
+            )
+            region_items = items[:]
+            if len(region_items) < total_count:
+                total_pages = (total_count + region_page_size - 1) // region_page_size
+                for page in range(2, total_pages + 1):
+                    if delay:
+                        time.sleep(delay)
+                    more, _ = _fetch_hira_page(
+                        PHARMACY_BASE_URL,
+                        encoded_key,
+                        page,
+                        region_page_size,
+                        max_retries,
+                        timeout=timeout,
+                        sido_cd=sido_cd,
+                        sggu_cd=sggu_cd,
+                    )
+                    region_items.extend(more)
+            for item in region_items:
+                yk = (item.get("ykiho") or "").strip()
+                if yk:
+                    deduped[yk] = item
+            succeeded.append(region_label)
+            print(
+                f"  HIRA rolling region {idx}/{len(regions)} {region_label}: "
+                f"{len(region_items)}/{total_count} (slice unique={len(deduped)})",
+                flush=True,
+            )
+        except Exception as exc:
+            failed.append(f"{region_label}: {exc}")
+            print(
+                f"  HIRA rolling region {idx}/{len(regions)} {region_label} failed (continuing): {exc}",
+                flush=True,
+            )
+
+    return list(deduped.values()), succeeded, failed
+
+
 def fetch_all_hira_pharmacies(
     api_key: str,
     page_size: int = 1000,
@@ -334,14 +429,7 @@ def fetch_all_hira_pharmacies(
     encoded_key = urllib.parse.quote(api_key, safe="")
     if by_sido:
         region_page_size = max(page_size, 2500)
-        targets: list[tuple[str, str, str | None]] = []
-        for sido_cd, sido_name in HIRA_SIDO_CODES:
-            split_sggus = HIRA_SPLIT_SGGU_CODES.get(sido_cd)
-            if split_sggus:
-                for sggu_cd in split_sggus:
-                    targets.append((sido_cd, f"{sido_name}/{sggu_cd}", sggu_cd))
-            else:
-                targets.append((sido_cd, sido_name, None))
+        targets = get_hira_region_units()
 
         deduped: dict[str, dict] = {}
         expected_total = 0

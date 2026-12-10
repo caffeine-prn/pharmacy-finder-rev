@@ -30,6 +30,7 @@ def generate_markers_json(pharmacies: list[dict], output_path: str) -> str:
             "p": p.get("phone", ""),
             "o": open_date,
         })
+    markers.sort(key=lambda m: (m["s"], m["g"], m["n"], m["id"]))
     output = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "count": len(markers),

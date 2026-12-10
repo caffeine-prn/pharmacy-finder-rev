@@ -2,15 +2,23 @@ name: Daily Pharmacy Sync
 
 on:
   schedule:
-    - cron: '0 3 * * *'  # KST 12:00 (UTC 03:00)
+    - cron: '23 3 * * *'  # KST 12:23 (UTC 03:23, off :00 spike)
   workflow_dispatch:
     inputs:
       deploy_only:
-        description: Deploy committed map data without repeating collection
+        description: Deploy frontend code to Vercel without repeating data collection
+        type: boolean
+        default: false
+      full_hira_refresh:
+        description: Fetch all 86 HIRA regions live instead of today's 14-day rolling slice
         type: boolean
         default: false
       allow_hira_snapshot_fallback:
-        description: Allow HIRA 2025.6 CSV + DB opclo snapshot fallback when HIRA API is down (manual recovery only)
+        description: Allow quarterly CSV + DB opclo snapshot fallback when HIRA full refresh fails
+        type: boolean
+        default: false
+      monthly_git_snapshot:
+        description: Force committing markers.json and sync-log.json snapshot to Git
         type: boolean
         default: false
 
@@ -59,10 +67,12 @@ jobs:
           STAFF_LOOKUP_DELAY_SECONDS: "0.5"
           STAFF_LOOKUP_TIMEOUT_SECONDS: "60"
           STAFF_LOOKUP_MAX_RETRIES: "4"
+          HIRA_SYNC_MODE: ${{ (inputs.full_hira_refresh == true || inputs.allow_hira_snapshot_fallback == true) && 'full' || 'rolling' }}
+          HIRA_ROLLING_CYCLE_DAYS: "14"
           HIRA_MAX_WORKERS: "1"
           HIRA_DELAY_SECONDS: "0.5"
           HIRA_TIMEOUT_SECONDS: "60"
-          HIRA_MAX_RETRIES: "4"
+          HIRA_MAX_RETRIES: "3"
           STAFF_LOOKUP_ENABLED: ${{ inputs.allow_hira_snapshot_fallback == true && 'false' || 'true' }}
           HIRA_ALLOW_SNAPSHOT_FALLBACK: ${{ inputs.allow_hira_snapshot_fallback == true && 'true' || 'false' }}
           HIRA_SKIP_API_FOR_SNAPSHOT: ${{ inputs.allow_hira_snapshot_fallback == true && 'true' || 'false' }}
@@ -74,11 +84,15 @@ jobs:
         run: |
           set +e
           python scripts/audit_missing_ykiho.py \
+            --mode name-search \
+            --limit 25 \
+            --rotating \
             --apply \
             --refresh-markers \
             --delay 0.5 \
             --max-workers 1 \
-            --timeout 60 \
+            --timeout 45 \
+            --max-retries 2 \
             --json /tmp/missing-ykiho-audit.json \
             2>&1 | tee -a /tmp/sync-daily.log
           status=${PIPESTATUS[0]}
@@ -115,21 +129,22 @@ jobs:
           if [ "${{ steps.daily_sync.outputs.exit_code }}" != "0" ]; then
             echo "Daily sync failed (exit_code=${{ steps.daily_sync.outputs.exit_code }}); restoring markers.json and skipping Vercel deploy"
             git checkout -- frontend/public/markers.json || true
-            if git diff --quiet -- frontend/public/sync-log.json; then
-              echo "sync-log.json unchanged"
-              echo "changed=false" >> "$GITHUB_OUTPUT"
-              echo "deploy_needed=false" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add frontend/public/sync-log.json
-            git commit -m "chore: record failed pharmacy sync log"
-            git push
-            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
             echo "deploy_needed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+
+          # Live markers.json and sync-log.json are served directly from Cloudflare R2.
+          # Commit a static fallback snapshot once per month (day 01) or when requested,
+          # which also prevents GitHub Actions' 60-day inactivity schedule disable.
+          DAY_OF_MONTH=$(date -u +%d)
+          if [ "$DAY_OF_MONTH" != "01" ] && [ "${{ inputs.monthly_git_snapshot }}" != "true" ]; then
+            echo "R2 updated directly; skipping daily Git commit and Vercel rebuild (next monthly snapshot on day 01)"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "deploy_needed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           if git diff --quiet -- frontend/public/markers.json frontend/public/sync-log.json; then
             echo "markers.json and sync-log.json are already up to date"
             echo "changed=false" >> "$GITHUB_OUTPUT"
@@ -139,7 +154,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add frontend/public/markers.json frontend/public/sync-log.json
-          git commit -m "chore: refresh pharmacy sync data"
+          git commit -m "chore: monthly pharmacy snapshot backup"
           git push
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "deploy_needed=true" >> "$GITHUB_OUTPUT"
@@ -169,8 +184,6 @@ jobs:
             frontend/public/markers.json
             frontend/public/sync-log.json
             /tmp/missing-ykiho-audit.json
-            /tmp/sync-daily.log
-          retention-days: 7
 
       - name: Fail workflow if sync failed
         if: ${{ inputs.deploy_only != true && steps.daily_sync.outputs.exit_code != '0' }}

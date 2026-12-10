@@ -133,3 +133,104 @@ def test_r2_mois_snapshot_roundtrip(monkeypatch):
     assert count == 1
     loaded = r2_storage.download_mois_raw_snapshot()
     assert loaded == rows
+
+
+def test_hira_rolling_14_day_partition_covers_all_86_regions_without_gaps():
+    from datetime import date, timedelta
+    from sources.hira_pharmacy import get_hira_region_units, select_rolling_region_units
+
+    all_units = get_hira_region_units()
+    assert len(all_units) == 86
+
+    base = date(2026, 12, 10)
+    seen = []
+    for offset in range(14):
+        _, chunk = select_rolling_region_units(base + timedelta(days=offset), cycle_days=14)
+        assert 6 <= len(chunk) <= 7
+        seen.extend(chunk)
+
+    assert len(seen) == 86
+    assert set(seen) == set(all_units)
+
+
+def test_d1_diff_upsert_skips_unchanged_and_writes_changed_or_new_rows():
+    existing = {
+        "id": "P1",
+        "ykiho": "YK1",
+        "name": "테스트약국",
+        "sido": "서울",
+        "sigungu": "강남구",
+        "address": "서울 강남구 1",
+        "road_address": "서울 강남구 테헤란로 1",
+        "phone": "02-111-1111",
+        "open_date": "2020-01-01",
+        "mois_license_date": "2020-01-01",
+        "mois_closed_date": None,
+        "mois_detail_status_code": "13",
+        "mois_detail_status_name": "영업중",
+        "mois_data_updated_at": None,
+        "hira_open_date": "2020-01-01",
+        "hira_last_event_type": None,
+        "hira_last_event_date": None,
+        "longitude": 127.0276,
+        "latitude": 37.4979,
+        "business_status": "영업/정상",
+        "business_status_code": "01",
+        "has_ykiho": 1,
+        "is_animal_pharmacy": 0,
+        "is_herbal_pharmacy": 1,
+        "is_cross_employed": 0,
+        "pharmacist_count": 0,
+        "herbal_pharmacist_count": 1,
+        "hira_staff_fetched_at": None,
+        "hira_staff_total_count": None,
+        "hours_mon": "09:00-18:00",
+        "hours_tue": None,
+        "hours_wed": None,
+        "hours_thu": None,
+        "hours_fri": None,
+        "hours_sat": None,
+        "hours_sun": None,
+        "hours_hol": None,
+        "localdata_id": "P1",
+        "nmc_id": "N1",
+        "source": "both",
+    }
+    client = _FakeD1Client({"FROM pharmacies": [existing]})
+
+    # 1. Identical row -> 0 SQL statements written
+    unchanged_in = {**existing, "has_ykiho": True, "is_animal_pharmacy": False, "is_herbal_pharmacy": True, "is_cross_employed": False}
+    d1_client.d1_upsert_pharmacies(client, [unchanged_in])
+    assert client.batches == []
+
+    # 2. Single-column change (phone) + 1 brand-new row -> writes both
+    changed_in = {**unchanged_in, "phone": "02-999-9999"}
+    new_in = {**unchanged_in, "id": "P2", "ykiho": "YK2", "name": "신규약국", "localdata_id": "P2"}
+    d1_client.d1_upsert_pharmacies(client, [changed_in, new_in])
+    joined = "\n".join(client.batches)
+    assert "02-999-9999" in joined
+    assert "'P2'" in joined
+
+
+def test_audit_missing_ykiho_deterministic_rotation_covers_all_remainder():
+    from datetime import date, timedelta
+    import audit_missing_ykiho
+
+    rows = [
+        {"id": f"P{i:03d}", "mois_license_date": f"2026-01-{(i % 28) + 1:02d}"}
+        for i in range(40)
+    ]
+    base = date(2026, 12, 10)
+    day0 = audit_missing_ykiho._select_deterministic_audit_slice(rows, limit=10, rotating=True, today=base)
+    day1 = audit_missing_ykiho._select_deterministic_audit_slice(rows, limit=10, rotating=True, today=base + timedelta(days=1))
+    assert len(day0) == 10
+    assert len(day1) == 10
+    # First 5 (newest) stay stable; next 5 rotate
+    assert [r["id"] for r in day0[:5]] == [r["id"] for r in day1[:5]]
+    assert [r["id"] for r in day0[5:]] != [r["id"] for r in day1[5:]]
+    # Over enough days, every remainder row is covered
+    covered = set()
+    for d in range(10):
+        sl = audit_missing_ykiho._select_deterministic_audit_slice(rows, limit=10, rotating=True, today=base + timedelta(days=d))
+        covered.update(r["id"] for r in sl)
+    assert len(covered) == 40
