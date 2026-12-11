@@ -1,8 +1,8 @@
 name: Daily Pharmacy Sync
 
 on:
-  schedule:
-    - cron: '23 3 * * *'  # KST 12:23 (UTC 03:23, off :00 spike)
+  # Scheduled daily at KST 12:23 (03:23 UTC) by Cloudflare Worker `pharmacy-finder-scheduler`
+  # via workflow_dispatch to avoid GitHub Actions free-tier cron delays/drops.
   workflow_dispatch:
     inputs:
       deploy_only:

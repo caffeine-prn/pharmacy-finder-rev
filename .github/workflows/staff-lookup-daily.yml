@@ -1,23 +1,23 @@
 name: Daily HIRA Staff Lookup
 
 on:
-  schedule:
-    - cron: '17 17 * * *'  # KST 02:17 (off :00 spike)
+  # Scheduled daily at KST 02:17 (17:17 UTC) by Cloudflare Worker `pharmacy-finder-scheduler`
+  # via workflow_dispatch to avoid GitHub Actions free-tier cron delays/drops.
   workflow_dispatch:
     inputs:
       limit:
         description: Maximum number of pharmacies to refresh
         type: number
-        default: 5000
+        default: 250
       refresh_days:
         description: Minimum age in days for existing staff records
         type: number
-        default: 1
+        default: 14
 
 jobs:
   staff-lookup:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v4
@@ -39,16 +39,16 @@ jobs:
           CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
           CF_R2_PUBLIC_BUCKET: pharmacy-finder-public
           CF_R2_BACKUP_BUCKET: pharmacy-finder-backups
-          STAFF_LOOKUP_LIMIT: ${{ inputs.limit || 5000 }}
-          STAFF_LOOKUP_REFRESH_DAYS: ${{ inputs.refresh_days || 1 }}
+          STAFF_LOOKUP_LIMIT: ${{ inputs.limit || 250 }}
+          STAFF_LOOKUP_REFRESH_DAYS: ${{ inputs.refresh_days || 14 }}
           STAFF_LOOKUP_DELAY_SECONDS: "0.5"
-          STAFF_LOOKUP_TIMEOUT_SECONDS: "60"
-          STAFF_LOOKUP_MAX_RETRIES: "4"
+          STAFF_LOOKUP_TIMEOUT_SECONDS: "45"
+          STAFF_LOOKUP_MAX_RETRIES: "3"
           STAFF_LOOKUP_COOLDOWN_AFTER: "3"
-          STAFF_LOOKUP_COOLDOWN_SECONDS: "30"
+          STAFF_LOOKUP_COOLDOWN_SECONDS: "20"
           STAFF_LOOKUP_CIRCUIT_BREAKER_THRESHOLD: "10"
-          STAFF_LOOKUP_MAX_RUNTIME_SECONDS: "18000"
-          STAFF_LOOKUP_FAIL_ON_ERROR: "true"
+          STAFF_LOOKUP_MAX_RUNTIME_SECONDS: "3600"
+          STAFF_LOOKUP_FAIL_ON_ERROR: "false"
 
       - name: Upload staff lookup log
         if: always()

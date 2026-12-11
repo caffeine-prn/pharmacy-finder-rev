@@ -177,7 +177,8 @@ def main() -> int:
                     if attempt == 2:
                         raise
                     log.warning(f"DB transport failure for {pharmacy['id']}; reconnecting ({attempt + 1}/2)")
-                    client.postgrest.session.close()
+                    if hasattr(client, "postgrest"):
+                        client.postgrest.session.close()
                     time.sleep((attempt + 1) * 3)
                     client = get_client()
             looked_up += 1

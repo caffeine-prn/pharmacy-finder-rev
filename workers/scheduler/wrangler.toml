@@ -1,0 +1,14 @@
+name = "pharmacy-finder-scheduler"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+# 03:23 UTC = 12:23 KST (Daily Pharmacy Sync)
+# 17:17 UTC = 02:17 KST (Daily HIRA Staff Lookup)
+crons = ["23 3 * * *", "17 17 * * *"]
+
+[vars]
+GITHUB_REPO = "caffeine-prn/pharmacy-finder-rev"
+GITHUB_REF = "main"
+CF_ACCOUNT_ID = "cdff2f7247aab6a5ce1c16ba62f41b83"
+CF_D1_DATABASE_ID = "3f7e0b23-39ad-4ee2-a674-1e52adda1ef9"
