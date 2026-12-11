@@ -413,11 +413,12 @@ def fetch_staff_lookup_due_candidates(
     """Find active ykiho pharmacies due for rolling HIRA staff lookup.
 
     Priority is:
-    1. No summary, raw API cache, or on-demand staff lookup evidence
-    2. Oldest lookup timestamp first
+    1. No summary, raw API cache, or on-demand staff lookup evidence (never queried)
+    2. Herbal / cross-employed pharmacies due for refresh (oldest lookup timestamp first)
+    3. General pharmacies due for refresh (oldest lookup timestamp first)
 
-    This lets a daily capped batch eventually cycle through all HIRA-matched
-    pharmacies without repeatedly hammering recently refreshed rows.
+    This keeps newly opened and herbal/cross-employed pharmacies fresh on the
+    configured refresh cadence while cycling through all remaining pharmacies.
     """
     cutoff = datetime.now(timezone.utc) - timedelta(days=refresh_days)
     candidates = []
@@ -427,7 +428,8 @@ def fetch_staff_lookup_due_candidates(
             client.table("pharmacies")
             .select(
                 "id,name,ykiho,open_date,mois_license_date,hira_open_date,"
-                "hira_staff_fetched_at,business_status,mois_closed_date,has_ykiho"
+                "hira_staff_fetched_at,business_status,mois_closed_date,has_ykiho,"
+                "is_herbal_pharmacy,is_cross_employed,herbal_pharmacist_count"
             )
             .eq("has_ykiho", True)
             .order("id")
@@ -455,9 +457,17 @@ def fetch_staff_lookup_due_candidates(
         for row in candidates
     }
     candidates = [row for row in candidates if effective[row["id"]] is None or effective[row["id"]] <= cutoff]
+
+    def _is_herbal_priority(row: dict) -> bool:
+        return (
+            bool(row.get("is_herbal_pharmacy"))
+            or bool(row.get("is_cross_employed"))
+            or int(row.get("herbal_pharmacist_count") or 0) > 0
+        )
+
     candidates.sort(
         key=lambda row: (
-            effective[row["id"]] is not None,
+            0 if effective[row["id"]] is None else (1 if _is_herbal_priority(row) else 2),
             effective[row["id"]] or datetime.min.replace(tzinfo=timezone.utc),
             row.get("mois_license_date") or row.get("hira_open_date") or row.get("open_date") or "",
             row.get("id") or "",

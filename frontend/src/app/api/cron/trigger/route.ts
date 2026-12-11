@@ -15,7 +15,7 @@ const JOB_CONFIG: Record<string, { workflow: string; defaultInputs: Record<strin
   staff: {
     workflow: "staff-lookup-daily.yml",
     defaultInputs: {
-      limit: "250",
+      limit: "2000",
       refresh_days: "14",
     },
   },

@@ -458,16 +458,35 @@ def d1_fetch_staff_lookup_candidates(
     return candidates
 
 
+def _is_herbal_priority_row(row: dict) -> bool:
+    return (
+        bool(row.get("is_herbal_pharmacy"))
+        or bool(row.get("is_cross_employed"))
+        or int(row.get("herbal_pharmacist_count") or 0) > 0
+    )
+
+
 def d1_fetch_staff_lookup_due_candidates(
     client: D1Client,
     limit: int,
     refresh_days: int = 1,
     parse_timestamp=None,
 ) -> list[dict]:
+    def _parse_ts(value) -> datetime | None:
+        if not value:
+            return None
+        if parse_timestamp:
+            return parse_timestamp(value)
+        try:
+            return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+
     cutoff = datetime.now(timezone.utc) - timedelta(days=refresh_days)
     rows = client.query(
         "SELECT id, name, ykiho, open_date, mois_license_date, hira_open_date, "
-        "hira_staff_fetched_at, business_status, mois_closed_date, has_ykiho "
+        "hira_staff_fetched_at, business_status, mois_closed_date, has_ykiho, "
+        "is_herbal_pharmacy, is_cross_employed, herbal_pharmacist_count "
         "FROM pharmacies WHERE has_ykiho = 1 AND mois_closed_date IS NULL ORDER BY id"
     )
     candidates = [
@@ -486,18 +505,18 @@ def d1_fetch_staff_lookup_due_candidates(
             for tr in ts_rows:
                 yk = tr.get("ykiho")
                 if yk in missing_ykihos and tr.get("ts") and yk not in fallback:
-                    ts = parse_timestamp(tr["ts"]) if parse_timestamp else datetime.fromisoformat(str(tr["ts"]).replace("Z", "+00:00"))
+                    ts = _parse_ts(tr["ts"])
                     if ts:
                         fallback[yk] = ts
 
     effective = {}
     for r in candidates:
-        ts = parse_timestamp(r.get("hira_staff_fetched_at")) if parse_timestamp else None
+        ts = _parse_ts(r.get("hira_staff_fetched_at"))
         effective[r["id"]] = ts or fallback.get(r["ykiho"])
     candidates = [r for r in candidates if effective[r["id"]] is None or effective[r["id"]] <= cutoff]
     candidates.sort(
         key=lambda r: (
-            effective[r["id"]] is not None,
+            0 if effective[r["id"]] is None else (1 if _is_herbal_priority_row(r) else 2),
             effective[r["id"]] or datetime.min.replace(tzinfo=timezone.utc),
             r.get("mois_license_date") or r.get("hira_open_date") or r.get("open_date") or "",
             r.get("id") or "",

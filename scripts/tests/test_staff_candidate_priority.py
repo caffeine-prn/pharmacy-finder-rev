@@ -1,6 +1,7 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from load.d1_client import d1_fetch_staff_lookup_due_candidates
 from load.supabase_loader import fetch_staff_lookup_due_candidates
 
 
@@ -35,8 +36,32 @@ class Client:
         return Query(self.tables[name])
 
 
-def pharmacy(ykiho, fetched=None):
-    return {'id': ykiho, 'ykiho': ykiho, 'has_ykiho': True, 'hira_staff_fetched_at': fetched}
+class FakeD1Client:
+    def __init__(self, pharmacies, raw=(), staff=()):
+        self.pharmacies = list(pharmacies)
+        self.raw = list(raw)
+        self.staff = list(staff)
+
+    def query(self, sql, params=None):
+        if 'FROM pharmacies' in sql:
+            return list(self.pharmacies)
+        if 'FROM hira_staff_lookup_raw' in sql:
+            return list(self.raw)
+        if 'FROM pharmacy_staff' in sql:
+            return list(self.staff)
+        return []
+
+
+def pharmacy(ykiho, fetched=None, *, herbal=False, cross=False, herbal_count=0):
+    return {
+        'id': ykiho,
+        'ykiho': ykiho,
+        'has_ykiho': True,
+        'hira_staff_fetched_at': fetched,
+        'is_herbal_pharmacy': herbal,
+        'is_cross_employed': cross,
+        'herbal_pharmacist_count': herbal_count,
+    }
 
 
 def test_true_unseen_precedes_null_summary_with_raw_api_evidence():
@@ -68,3 +93,44 @@ def test_summary_timestamp_keeps_zero_result_lookup_out_of_unseen_priority():
     client = Client([pharmacy('a-zero', '2022-01-01T00:00:00+00:00'), pharmacy('z-older')], [{'ykiho': 'z-older', 'fetched_at': '2021-01-01T00:00:00+00:00'}])
     # When sorting due lookups, then effective lookup age determines priority.
     assert [row['ykiho'] for row in fetch_staff_lookup_due_candidates(client, 10)] == ['z-older', 'a-zero']
+
+
+def test_three_tier_priority_orders_unseen_then_herbal_due_then_general_due():
+    now = datetime.now(timezone.utc)
+    recent = (now - timedelta(days=3)).isoformat()
+    due_herbal_newer = (now - timedelta(days=20)).isoformat()
+    due_cross_older = (now - timedelta(days=25)).isoformat()
+    due_general_oldest = (now - timedelta(days=60)).isoformat()
+    rows = [
+        pharmacy('general-oldest', due_general_oldest),
+        pharmacy('herbal-recent', recent, herbal=True),
+        pharmacy('herbal-due', due_herbal_newer, herbal=True),
+        pharmacy('cross-due', due_cross_older, cross=True),
+        pharmacy('new-unseen', None),
+    ]
+    supa_result = fetch_staff_lookup_due_candidates(Client(rows), limit=10, refresh_days=14)
+    assert [r['ykiho'] for r in supa_result] == [
+        'new-unseen',
+        'cross-due',
+        'herbal-due',
+        'general-oldest',
+    ]
+
+    d1_rows = [
+        {
+            **r,
+            'has_ykiho': 1,
+            'is_herbal_pharmacy': 1 if r['is_herbal_pharmacy'] else 0,
+            'is_cross_employed': 1 if r['is_cross_employed'] else 0,
+            'business_status': '영업중',
+            'mois_closed_date': None,
+        }
+        for r in rows
+    ]
+    d1_result = d1_fetch_staff_lookup_due_candidates(FakeD1Client(d1_rows), limit=10, refresh_days=14)
+    assert [r['ykiho'] for r in d1_result] == [
+        'new-unseen',
+        'cross-due',
+        'herbal-due',
+        'general-oldest',
+    ]
