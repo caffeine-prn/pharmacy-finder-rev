@@ -90,7 +90,7 @@ export function DataFreshnessFooter() {
                     {f.source === "staff_info" && "인력정보"}
                     {f.source === "localdata_animal" && "동물약국"}
                     {f.source === "mois_animal_pharmacy_api" && "행안부 동물약국"}
-                    {f.source === "cf_cron_scheduler" && "자동 스케줄러"}
+                    {f.source === "cron_scheduler" && "자동 스케줄러"}
                   </span>
                   <span className="text-xs text-zinc-700 font-mono">
                     {f.source.startsWith("hira_staff_lookup") && f.last_sync

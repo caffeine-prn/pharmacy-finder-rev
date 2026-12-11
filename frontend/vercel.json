@@ -3,6 +3,16 @@
   "outputDirectory": ".next",
   "framework": "nextjs",
   "regions": ["icn1"],
+  "crons": [
+    {
+      "path": "/api/cron/trigger?job=daily",
+      "schedule": "23 3 * * *"
+    },
+    {
+      "path": "/api/cron/trigger?job=staff",
+      "schedule": "17 17 * * *"
+    }
+  ],
   "headers": [
     {
       "source": "/markers.json",
