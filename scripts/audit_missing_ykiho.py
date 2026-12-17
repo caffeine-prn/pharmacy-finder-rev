@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 from load.cdn_json import generate_markers_json
 from load.d1_client import D1Client, _normalize_bool_fields, _sql_lit, is_d1_enabled
 from load.r2_storage import r2_configured, upload_public_json
+from load.sqlite_r2_client import LocalSqliteR2Client, export_public_r2_bundles, is_sqlite_r2_enabled
 from sources.hira_pharmacy import (
     DEFAULT_HIRA_DELAY_SECONDS,
     DEFAULT_HIRA_MAX_RETRIES,
@@ -197,9 +198,21 @@ def _select_deterministic_audit_slice(
     return newest_part + rotated
 
 
-def _active_missing_ykiho(limit: int | None, *, rotating: bool = False) -> list[dict]:
+def _get_sqlite_or_d1_client() -> D1Client | None:
+    if is_sqlite_r2_enabled():
+        return LocalSqliteR2Client()
     if is_d1_enabled():
-        client = D1Client()
+        return D1Client()
+    return None
+
+
+def _active_missing_ykiho(
+    limit: int | None,
+    *,
+    rotating: bool = False,
+    client: D1Client | None = None,
+) -> list[dict]:
+    if client is not None:
         rows = client.query(
             "SELECT id, name, ykiho, has_ykiho, sido, sigungu, address, road_address, phone, "
             "open_date, mois_license_date, mois_closed_date, business_status, "
@@ -227,9 +240,8 @@ def _active_missing_ykiho(limit: int | None, *, rotating: bool = False) -> list[
     return _select_deterministic_audit_slice(rows, limit, rotating=rotating)
 
 
-def _existing_ykihos(ykihos: set[str]) -> dict[str, dict]:
-    if is_d1_enabled():
-        client = D1Client()
+def _existing_ykihos(ykihos: set[str], client: D1Client | None = None) -> dict[str, dict]:
+    if client is not None:
         existing = {}
         sorted_yk = sorted(ykihos)
         for i in range(0, len(sorted_yk), 50):
@@ -248,9 +260,8 @@ def _existing_ykihos(ykihos: set[str]) -> dict[str, dict]:
     return existing
 
 
-def _refresh_markers(output_path: Path) -> int:
-    if is_d1_enabled():
-        client = D1Client()
+def _refresh_markers(output_path: Path, client: D1Client | None = None) -> int:
+    if client is not None:
         rows = [
             _normalize_bool_fields(r)
             for r in client.query(
@@ -299,8 +310,9 @@ def main() -> int:
 
     _load_env_file(ROOT / "frontend/.env.production.local")
     api_key = _env("DRUG_API_KEY")
+    client = _get_sqlite_or_d1_client()
 
-    pharmacies = _active_missing_ykiho(args.limit, rotating=args.rotating)
+    pharmacies = _active_missing_ykiho(args.limit, rotating=args.rotating, client=client)
     results = []
     strong = []
     errors = []
@@ -384,7 +396,7 @@ def main() -> int:
         strong_counts: dict[str, int] = {}
         for _, match in strong:
             strong_counts[match["ykiho"]] = strong_counts.get(match["ykiho"], 0) + 1
-        existing = _existing_ykihos({match["ykiho"] for _, match in strong})
+        existing = _existing_ykihos({match["ykiho"] for _, match in strong}, client=client)
         for local, match in strong:
             if strong_counts.get(match["ykiho"], 0) > 1:
                 skipped_conflicts.append({
@@ -408,9 +420,8 @@ def main() -> int:
                 continue
             try:
                 patch = _patch_payload(local, match)
-                if is_d1_enabled():
+                if client is not None:
                     patch.pop("location", None)
-                    client = D1Client()
                     sets = ", ".join(f"{k}={_sql_lit(v)}" for k, v in patch.items())
                     client.execute(f"UPDATE pharmacies SET {sets} WHERE id={_sql_lit(local['id'])}")
                     patched = [{"id": local["id"], "ykiho": match["ykiho"]}]
@@ -423,9 +434,21 @@ def main() -> int:
                 print(f"  ERROR apply {local['name']} -> {match['ykiho']}: {exc}", flush=True)
 
     marker_rows = None
-    if args.apply and args.refresh_markers:
-        marker_rows = _refresh_markers(ROOT / "frontend/public/markers.json")
+    if args.apply and args.refresh_markers and applied:
+        marker_rows = _refresh_markers(ROOT / "frontend/public/markers.json", client=client)
         print(f"Regenerated markers from {marker_rows} pharmacy rows", flush=True)
+    if isinstance(client, LocalSqliteR2Client):
+        if applied:
+            export_public_r2_bundles(
+                client,
+                include_markers=False,
+                include_catalog=True,
+                include_staff=False,
+                include_sync_status=False,
+            )
+            client.flush(close=True)
+        else:
+            client.close()
 
     summary = {
         "audited": len(pharmacies),

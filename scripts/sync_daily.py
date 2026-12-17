@@ -52,6 +52,7 @@ from load.supabase_loader import (
 )
 from load.cdn_json import generate_markers_json
 from load.r2_storage import r2_configured, upload_public_json
+from load.sqlite_r2_client import LocalSqliteR2Client, export_public_r2_bundles
 
 log = setup_logger()
 
@@ -599,6 +600,15 @@ def main():
                 errors=errors,
                 metadata=sync_metadata,
             )
+            if isinstance(client, LocalSqliteR2Client):
+                export_public_r2_bundles(
+                    client,
+                    include_markers=False,
+                    include_catalog=False,
+                    include_staff=False,
+                    include_sync_status=True,
+                )
+                client.flush(close=True)
         except Exception as log_err:
             log.error(f"  Failed to record aborted sync_log: {log_err}")
         log.info(f"=== Sync aborted (failed): {guard_msg} ===")
@@ -831,6 +841,15 @@ def main():
                 errors=errors,
                 metadata=sync_metadata,
             )
+            if isinstance(client, LocalSqliteR2Client):
+                export_public_r2_bundles(
+                    client,
+                    include_markers=False,
+                    include_catalog=False,
+                    include_staff=False,
+                    include_sync_status=True,
+                )
+                client.flush(close=True)
         except Exception as log_err:
             log.error(f"  Failed to record integrity-guard sync_log: {log_err}")
         log.info(f"=== Sync aborted (failed): {guard_msg} ===")
@@ -1033,6 +1052,19 @@ def main():
         if r2_configured():
             uploaded_bytes = upload_public_json(output_path, "markers.json")
             log.info(f"  Uploaded markers.json to Cloudflare R2 ({uploaded_bytes:,} B)")
+            if isinstance(client, LocalSqliteR2Client):
+                bundle_stats = export_public_r2_bundles(
+                    client,
+                    include_markers=False,
+                    include_catalog=True,
+                    include_staff=True,
+                    include_sync_status=False,
+                )
+                log.info(
+                    "  Uploaded R2 public catalog/staff bundles: "
+                    f"catalog={bundle_stats.get('catalog_count', 0)} ({bundle_stats.get('catalog_bytes', 0):,} B), "
+                    f"staff={bundle_stats.get('staff_ykiho_count', 0)} ({bundle_stats.get('staff_bytes', 0):,} B)"
+                )
         stages.success(stage, count=len(marker_pharmacies), output_path=output_path)
     else:
         log.warning("Step 6 skipped: sync failed; preserving existing markers.json")
@@ -1046,6 +1078,16 @@ def main():
                  new_pharmacies=change_stats["new_count"],
                  closed_pharmacies=change_stats["closed_count"],
                  changed_pharmacies=change_stats["changed_count"])
+        if isinstance(client, LocalSqliteR2Client):
+            export_public_r2_bundles(
+                client,
+                include_markers=False,
+                include_catalog=False,
+                include_staff=False,
+                include_sync_status=True,
+            )
+            flushed_bytes = client.flush(close=True)
+            log.info(f"  Uploaded R2 master SQLite snapshot ({flushed_bytes:,} B gzipped)")
 
     log.info(f"=== Sync complete: {status} ({len(all_pharmacies)} pharmacies) ===")
     if errors:

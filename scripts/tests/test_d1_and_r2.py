@@ -249,3 +249,130 @@ def test_update_freshness_redacts_service_key():
     assert "INSERT INTO data_freshness" in sql
     assert "SECRET123" not in params[4]
     assert "serviceKey=[REDACTED]" in params[4]
+
+
+def test_sqlite_r2_client_roundtrip_and_public_bundle_exports(monkeypatch, tmp_path):
+    import load.sqlite_r2_client as sqlite_r2
+
+    stored = {}
+
+    def fake_upload(bucket, key, data, content_type, cache_control=None, max_retries=3):
+        stored[(bucket, key)] = (data, content_type)
+        return len(data)
+
+    def fake_download_opt(bucket, key, max_retries=3):
+        item = stored.get((bucket, key))
+        return item[0] if item else None
+
+    monkeypatch.setenv("CF_API_TOKEN", "tok")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acct")
+    monkeypatch.setenv("STORAGE_BACKEND", "sqlite_r2")
+    monkeypatch.setattr(r2_storage, "upload_r2_bytes", fake_upload)
+    monkeypatch.setattr(r2_storage, "download_r2_bytes_optional", fake_download_opt)
+
+    db_path1 = tmp_path / "master1.db"
+    client = sqlite_r2.LocalSqliteR2Client(db_path=db_path1)
+    assert isinstance(client, d1_client.D1Client)
+    assert client.downloaded_from_r2 is False
+
+    supabase_loader.upsert_pharmacies(
+        client,
+        [
+            {
+                "id": "P1",
+                "ykiho": "YK1",
+                "name": "테스트약국",
+                "sido": "서울",
+                "sigungu": "강남구",
+                "address": "서울 강남구 1",
+                "road_address": "서울 강남구 테헤란로 1",
+                "phone": "02-111-1111",
+                "open_date": "2020-01-01",
+                "mois_license_date": "2020-01-01",
+                "longitude": 127.0276,
+                "latitude": 37.4979,
+                "business_status": "영업/정상",
+                "business_status_code": "01",
+                "has_ykiho": True,
+                "is_herbal_pharmacy": True,
+                "herbal_pharmacist_count": 1,
+                "hours_mon": "09:00-18:00",
+                "nmc_id": "NMC1",
+                "source": "both",
+            }
+        ],
+    )
+    # Upserting again without NMC hours preserves existing hours (no spurious wipe)
+    supabase_loader.upsert_pharmacies(
+        client,
+        [
+            {
+                "id": "P1",
+                "ykiho": "YK1",
+                "name": "테스트약국",
+                "sido": "서울",
+                "sigungu": "강남구",
+                "address": "서울 강남구 1",
+                "road_address": "서울 강남구 테헤란로 1",
+                "phone": "02-111-1111",
+                "open_date": "2020-01-01",
+                "mois_license_date": "2020-01-01",
+                "longitude": 127.0276,
+                "latitude": 37.4979,
+                "business_status": "영업/정상",
+                "business_status_code": "01",
+                "has_ykiho": True,
+                "is_herbal_pharmacy": True,
+                "herbal_pharmacist_count": 1,
+                "source": "both",
+            }
+        ],
+    )
+    row = client.query("SELECT hours_mon, nmc_id FROM pharmacies WHERE id = ?", ["P1"])[0]
+    assert row["hours_mon"] == "09:00-18:00"
+    assert row["nmc_id"] == "NMC1"
+
+    supabase_loader.upsert_staff_lookup_result(
+        client,
+        {"id": "P1", "ykiho": "YK1", "name": "테스트약국"},
+        [{"ykiho": "YK1", "staff_type_code": "072", "staff_type_name": "한약사", "staff_count": 1}],
+        total_count=1,
+        fetched_at="2026-12-17T00:00:00+00:00",
+    )
+    supabase_loader.update_freshness(client, "mois_pharmacy_api", "2026-12-17", 1)
+    supabase_loader.log_sync(client, "daily", "2026-12-17T00:00:00+00:00", "success", pharmacy_count=1)
+
+    markers_file = tmp_path / "markers.json"
+    stats = sqlite_r2.export_public_r2_bundles(client, markers_output_path=markers_file)
+    assert stats["catalog_count"] == 1
+    assert stats["staff_ykiho_count"] == 1
+    assert markers_file.exists()
+
+    flushed = client.flush(close=True)
+    assert flushed > 0
+
+    # Verify fresh client downloads the persisted master DB from R2
+    db_path2 = tmp_path / "master2.db"
+    client2 = sqlite_r2.LocalSqliteR2Client(db_path=db_path2)
+    assert client2.downloaded_from_r2 is True
+    rows2 = client2.query("SELECT id, name, herbal_pharmacist_count FROM pharmacies")
+    assert len(rows2) == 1
+    assert rows2[0]["name"] == "테스트약국"
+    assert rows2[0]["herbal_pharmacist_count"] == 1
+    client2.close()
+
+    # Verify exported public bundles are valid JSON / gzip JSON
+    cat_raw, cat_ct = stored[("pharmacy-finder-public", "pharmacies-catalog.json.gz")]
+    assert cat_ct == "application/gzip"
+    cat_json = json.loads(gzip.decompress(cat_raw).decode("utf-8"))
+    assert cat_json["count"] == 1
+    assert cat_json["pharmacies"][0]["id"] == "P1"
+
+    staff_raw, _ = stored[("pharmacy-finder-public", "staff-lookup.json.gz")]
+    staff_json = json.loads(gzip.decompress(staff_raw).decode("utf-8"))
+    assert staff_json["by_ykiho"]["YK1"]["r"] == [["072", "한약사", 1]]
+
+    sync_raw, _ = stored[("pharmacy-finder-public", "sync-status.json")]
+    sync_json = json.loads(sync_raw.decode("utf-8"))
+    assert len(sync_json["freshness"]) == 1
+    assert len(sync_json["syncLogs"]) == 1

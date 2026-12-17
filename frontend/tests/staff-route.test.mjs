@@ -4,14 +4,13 @@ import { NextRequest } from 'next/server';
 const writes = [];
 const pharmacy = { id: 'test-id', name: 'Test Pharmacy', ykiho: 'test-ykiho', hira_staff_fetched_at: null, hira_staff_total_count: null };
 
-mock.module('@/lib/d1', () => ({
-  d1First: async (sql) => (sql.includes('FROM pharmacies') ? pharmacy : null),
-  d1Query: async () => [],
-  d1Run: async (sql, params) => {
-    writes.push({ sql, params });
-    return { changes: 1, lastRowId: 1 };
+mock.module('@/lib/r2Data', () => ({
+  getPharmacyById: async (id) => (id === pharmacy.id ? pharmacy : null),
+  getCachedStaffRowsFromR2: async () => ({ rows: [], fetchedAt: null }),
+  getStaffOverride: async () => null,
+  putStaffOverride: async (id, payload) => {
+    writes.push({ id, payload });
   },
-  parseJsonColumn: (val, fallback) => (typeof val === 'string' ? JSON.parse(val) : val ?? fallback),
 }));
 
 const { POST, maxDuration } = await import('../src/app/api/pharmacy/[id]/staff/route');

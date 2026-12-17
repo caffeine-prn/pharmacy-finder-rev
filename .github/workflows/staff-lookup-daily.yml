@@ -14,6 +14,10 @@ on:
         type: number
         default: 14
 
+concurrency:
+  group: pharmacy-finder-master-db
+  cancel-in-progress: false
+
 jobs:
   staff-lookup:
     runs-on: ubuntu-latest
@@ -36,7 +40,7 @@ jobs:
           DRUG_API_KEY: ${{ secrets.DRUG_API_KEY }}
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
-          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          STORAGE_BACKEND: sqlite_r2
           CF_R2_PUBLIC_BUCKET: pharmacy-finder-public
           CF_R2_BACKUP_BUCKET: pharmacy-finder-backups
           STAFF_LOOKUP_LIMIT: ${{ inputs.limit || 2000 }}

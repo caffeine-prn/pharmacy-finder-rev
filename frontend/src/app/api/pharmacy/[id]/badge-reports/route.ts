@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { createHash, randomUUID } from "crypto";
-import { d1First, d1Run } from "@/lib/d1";
+import { d1Run } from "@/lib/d1";
+import { getPharmacyById } from "@/lib/r2Data";
 import { isCommunityBadgeType, isEvidenceType, sanitizeText } from "@/lib/badges";
 
 function hashIp(value: string | null) {
@@ -31,10 +32,7 @@ export async function POST(
   }
 
   try {
-    const pharmacy = await d1First<{ id: string }>(
-      "SELECT id FROM pharmacies WHERE id = ?",
-      [params.id]
-    );
+    const pharmacy = await getPharmacyById(params.id);
     if (!pharmacy) {
       return NextResponse.json({ error: "약국을 찾을 수 없습니다." }, { status: 404 });
     }

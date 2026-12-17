@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { d1Run } from "@/lib/d1";
+import { putCronHeartbeatToR2 } from "@/lib/r2Data";
 
 export const dynamic = "force-dynamic";
 
@@ -58,18 +58,9 @@ async function hasActiveRun(token: string, workflow: string) {
 }
 
 async function recordHeartbeat(notes: string) {
-  const now = new Date().toISOString();
-  const dataDate = now.slice(0, 10);
-  await d1Run(
-    `INSERT INTO data_freshness (source, last_sync, data_date, record_count, notes)
-     VALUES ('cron_scheduler', ?, ?, 1, ?)
-     ON CONFLICT(source) DO UPDATE SET
-       last_sync = excluded.last_sync,
-       data_date = excluded.data_date,
-       record_count = data_freshness.record_count + 1,
-       notes = excluded.notes`,
-    [now, dataDate, notes]
-  ).catch((err) => console.error("Failed to record cron_scheduler heartbeat:", err));
+  await putCronHeartbeatToR2(notes).catch((err) =>
+    console.error("Failed to record cron_scheduler heartbeat to R2:", err)
+  );
 }
 
 export async function GET(request: NextRequest) {

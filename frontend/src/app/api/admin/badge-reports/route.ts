@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { d1Query } from "@/lib/d1";
 import { requireAdmin } from "@/lib/adminAuth";
+import { getPharmaciesByIds } from "@/lib/r2Data";
 
 export const dynamic = "force-dynamic";
 
@@ -12,40 +13,35 @@ export async function GET(request: NextRequest) {
 
   try {
     const rows = await d1Query<Record<string, unknown>>(
-      `SELECT r.*,
-              p.id AS p_id, p.name AS p_name, p.sido AS p_sido, p.sigungu AS p_sigungu,
-              p.road_address AS p_road_address, p.address AS p_address,
-              p.has_ykiho AS p_has_ykiho, p.pharmacist_count AS p_pharmacist_count,
-              p.herbal_pharmacist_count AS p_herbal_pharmacist_count,
-              p.hira_staff_fetched_at AS p_hira_staff_fetched_at
-       FROM pharmacy_badge_reports r
-       LEFT JOIN pharmacies p ON p.id = r.pharmacy_id
-       WHERE r.report_status = ?
-       ORDER BY r.created_at DESC
+      `SELECT *
+       FROM pharmacy_badge_reports
+       WHERE report_status = ?
+       ORDER BY created_at DESC
        LIMIT 100`,
       [status]
     );
 
+    const pharmacyIds = Array.from(
+      new Set(rows.map((r) => String(r.pharmacy_id || "")).filter(Boolean))
+    );
+    const pharmacyMap = await getPharmaciesByIds(pharmacyIds).catch(() => new Map());
+
     const reports = rows.map((row) => {
-      const {
-        p_id, p_name, p_sido, p_sigungu, p_road_address, p_address,
-        p_has_ykiho, p_pharmacist_count, p_herbal_pharmacist_count, p_hira_staff_fetched_at,
-        ...report
-      } = row;
+      const p = pharmacyMap.get(String(row.pharmacy_id || ""));
       return {
-        ...report,
-        pharmacies: p_id
+        ...row,
+        pharmacies: p
           ? {
-              id: p_id,
-              name: p_name,
-              sido: p_sido,
-              sigungu: p_sigungu,
-              road_address: p_road_address,
-              address: p_address,
-              has_ykiho: Boolean(p_has_ykiho),
-              pharmacist_count: Number(p_pharmacist_count ?? 0),
-              herbal_pharmacist_count: Number(p_herbal_pharmacist_count ?? 0),
-              hira_staff_fetched_at: p_hira_staff_fetched_at,
+              id: p.id,
+              name: p.name,
+              sido: p.sido,
+              sigungu: p.sigungu,
+              road_address: p.road_address,
+              address: p.address,
+              has_ykiho: Boolean(p.has_ykiho),
+              pharmacist_count: Number(p.pharmacist_count ?? 0),
+              herbal_pharmacist_count: Number(p.herbal_pharmacist_count ?? 0),
+              hira_staff_fetched_at: p.hira_staff_fetched_at,
             }
           : null,
       };

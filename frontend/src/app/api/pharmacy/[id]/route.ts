@@ -1,6 +1,11 @@
 // frontend/src/app/api/pharmacy/[id]/route.ts
 import { NextRequest, NextResponse } from "next/server";
-import { d1First, d1Query, normalizePharmacyRow } from "@/lib/d1";
+import { d1Query } from "@/lib/d1";
+import {
+  applyStaffOverrideToPharmacy,
+  getPharmacyById,
+  getStaffOverride,
+} from "@/lib/r2Data";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
@@ -10,23 +15,26 @@ export async function GET(
   { params }: { params: { id: string } }
 ) {
   try {
-    const [pharmacy, badgeAssertions] = await Promise.all([
-      d1First<Record<string, unknown>>("SELECT * FROM pharmacies WHERE id = ?", [params.id]),
+    const [pharmacy, staffOverride, badgeAssertions] = await Promise.all([
+      getPharmacyById(params.id),
+      getStaffOverride(params.id),
       d1Query<Record<string, unknown>>(
         `SELECT * FROM pharmacy_badge_assertions
          WHERE pharmacy_id = ? AND assertion_status = 'published'
          ORDER BY confirmed_at DESC`,
         [params.id]
-      ),
+      ).catch(() => []),
     ]);
 
     if (!pharmacy) {
       return NextResponse.json({ error: "Pharmacy not found" }, { status: 404 });
     }
 
+    const merged = applyStaffOverrideToPharmacy(pharmacy, staffOverride);
+
     return NextResponse.json(
       {
-        ...normalizePharmacyRow(pharmacy),
+        ...merged,
         badge_assertions: badgeAssertions,
       },
       {
@@ -37,7 +45,7 @@ export async function GET(
     );
   } catch (error) {
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Database query failed" },
+      { error: error instanceof Error ? error.message : "Pharmacy lookup failed" },
       { status: 500 }
     );
   }

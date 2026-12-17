@@ -1,8 +1,9 @@
 // frontend/src/app/api/pharmacies/route.ts
 import { NextRequest, NextResponse } from "next/server";
-import { d1First, d1Query, normalizePharmacyRow } from "@/lib/d1";
-import { buildSidoSqlClause } from "@/lib/sido";
-import type { SortField, SortDirection } from "@/lib/types";
+import { d1Query } from "@/lib/d1";
+import { getPharmacyCatalog } from "@/lib/r2Data";
+import { matchesSidoFilter } from "@/lib/sido";
+import type { Pharmacy, SortField, SortDirection } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -17,6 +18,8 @@ const VALID_SORT_FIELDS: SortField[] = [
   "pharmacist_count",
   "herbal_pharmacist_count",
 ];
+
+const NUMERIC_SORT_FIELDS = new Set<SortField>(["pharmacist_count", "herbal_pharmacist_count"]);
 
 async function getCommunityHerbalPharmacyIds(): Promise<string[]> {
   try {
@@ -33,6 +36,26 @@ async function getCommunityHerbalPharmacyIds(): Promise<string[]> {
   }
 }
 
+function compareSortField(a: Pharmacy, b: Pharmacy, field: SortField, dir: number): number {
+  const av = a[field];
+  const bv = b[field];
+  const aNull = av === null || av === undefined;
+  const bNull = bv === null || bv === undefined;
+  if (aNull !== bNull) return aNull ? 1 : -1;
+  if (!aNull && !bNull) {
+    let cmp = 0;
+    if (NUMERIC_SORT_FIELDS.has(field)) {
+      cmp = Number(av) - Number(bv);
+    } else {
+      const sa = String(av);
+      const sb = String(bv);
+      cmp = sa < sb ? -1 : sa > sb ? 1 : 0;
+    }
+    if (cmp !== 0) return cmp * dir;
+  }
+  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+}
+
 export async function GET(request: NextRequest) {
   const { searchParams } = request.nextUrl;
 
@@ -42,7 +65,7 @@ export async function GET(request: NextRequest) {
     isExport ? 1000 : 100,
     Math.max(1, parseInt(searchParams.get("pageSize") || searchParams.get("limit") || "50", 10))
   );
-  const search = (searchParams.get("search") || "").trim();
+  const search = (searchParams.get("search") || "").trim().toLowerCase();
   const sido = searchParams.get("sido") || "";
   const sigungu = searchParams.get("sigungu") || "";
   const herbal = searchParams.get("herbal") === "true";
@@ -55,95 +78,63 @@ export async function GET(request: NextRequest) {
   let sortField = (searchParams.get("sortField") || "name") as SortField;
   if (!VALID_SORT_FIELDS.includes(sortField)) sortField = "name";
   const sortDirection = (searchParams.get("sortDir") || searchParams.get("sortDirection") || "asc") as SortDirection;
-  const directionSql = sortDirection === "desc" ? "DESC" : "ASC";
-
-  const communityHerbalIds = await getCommunityHerbalPharmacyIds();
-
-  const whereClauses: string[] = [
-    "business_status = '영업/정상'",
-    "mois_closed_date IS NULL",
-  ];
-  const params: unknown[] = [];
-
-  if (search) {
-    const likePattern = `%${search.replace(/[%_\\]/g, "\\$&")}%`;
-    whereClauses.push(
-      "(name LIKE ? ESCAPE '\\' OR phone LIKE ? ESCAPE '\\' OR address LIKE ? ESCAPE '\\' OR road_address LIKE ? ESCAPE '\\')"
-    );
-    params.push(likePattern, likePattern, likePattern, likePattern);
-  }
-
-  const sidoClause = buildSidoSqlClause(sido);
-  if (sidoClause) {
-    whereClauses.push(sidoClause.clause);
-    params.push(...sidoClause.params);
-  }
-
-  if (sigungu) {
-    whereClauses.push("sigungu = ?");
-    params.push(sigungu);
-  }
-
-  if (herbal) {
-    if (communityHerbalIds.length > 0) {
-      const placeholders = communityHerbalIds.map(() => "?").join(", ");
-      whereClauses.push(`(is_herbal_pharmacy = 1 OR id IN (${placeholders}))`);
-      params.push(...communityHerbalIds);
-    } else {
-      whereClauses.push("is_herbal_pharmacy = 1");
-    }
-  }
-
-  if (animal) {
-    whereClauses.push("is_animal_pharmacy = 1");
-  }
-  if (cross) {
-    whereClauses.push("is_cross_employed = 1");
-  }
-  if (noYkiho) {
-    whereClauses.push("has_ykiho = 0");
-  }
-  if (openedFrom) {
-    whereClauses.push("open_date >= ?");
-    params.push(openedFrom);
-  }
-  if (openedTo) {
-    whereClauses.push("open_date <= ?");
-    params.push(openedTo);
-  }
-
-  const whereSql = whereClauses.join(" AND ");
-  const offset = (page - 1) * pageSize;
+  const dir = sortDirection === "desc" ? -1 : 1;
 
   try {
-    const [countRow, rawRows] = await Promise.all([
-      d1First<{ total: number }>(
-        `SELECT COUNT(*) AS total FROM pharmacies WHERE ${whereSql}`,
-        params
-      ),
-      d1Query<Record<string, unknown>>(
-        `SELECT id, ykiho, name, address, road_address, phone, sido, sigungu,
-                open_date, mois_license_date, hira_open_date, hira_staff_fetched_at,
-                hira_staff_total_count, latitude, longitude, pharmacist_count,
-                herbal_pharmacist_count, is_herbal_pharmacy, is_animal_pharmacy,
-                is_cross_employed, has_ykiho
-         FROM pharmacies
-         WHERE ${whereSql}
-         ORDER BY (${sortField} IS NULL) ASC, ${sortField} ${directionSql}, id ASC
-         LIMIT ? OFFSET ?`,
-        [...params, pageSize, offset]
-      ),
+    const [catalog, communityHerbalIds] = await Promise.all([
+      getPharmacyCatalog(),
+      getCommunityHerbalPharmacyIds(),
     ]);
-
-    const total = Number(countRow?.total || 0);
     const communityHerbalSet = new Set(communityHerbalIds);
-    const rows = rawRows.map((row) => ({
-      ...normalizePharmacyRow(row),
-      community_herbal_staff_reported: communityHerbalSet.has(String(row.id)),
+
+    const filtered: Pharmacy[] = [];
+    for (const p of catalog.activeList) {
+      if (sido && !matchesSidoFilter(p.sido, p.sigungu, sido)) continue;
+      if (sigungu && p.sigungu !== sigungu) continue;
+      if (herbal && !p.is_herbal_pharmacy && !communityHerbalSet.has(p.id)) continue;
+      if (animal && !p.is_animal_pharmacy) continue;
+      if (cross && !p.is_cross_employed) continue;
+      if (noYkiho && p.has_ykiho) continue;
+      if (openedFrom && (!p.open_date || p.open_date < openedFrom)) continue;
+      if (openedTo && (!p.open_date || p.open_date > openedTo)) continue;
+      if (search) {
+        const hay = `${p.name || ""}\0${p.phone || ""}\0${p.address || ""}\0${p.road_address || ""}`.toLowerCase();
+        if (!hay.includes(search)) continue;
+      }
+      filtered.push(p);
+    }
+
+    filtered.sort((a, b) => compareSortField(a, b, sortField, dir));
+
+    const total = filtered.length;
+    const offset = (page - 1) * pageSize;
+    const pageRows = filtered.slice(offset, offset + pageSize).map((p) => ({
+      id: p.id,
+      ykiho: p.ykiho,
+      name: p.name,
+      address: p.address,
+      road_address: p.road_address,
+      phone: p.phone,
+      sido: p.sido,
+      sigungu: p.sigungu,
+      open_date: p.open_date,
+      mois_license_date: p.mois_license_date,
+      hira_open_date: p.hira_open_date,
+      hira_staff_fetched_at: p.hira_staff_fetched_at,
+      hira_staff_total_count: p.hira_staff_total_count,
+      latitude: p.latitude,
+      longitude: p.longitude,
+      pharmacist_count: p.pharmacist_count,
+      herbal_pharmacist_count: p.herbal_pharmacist_count,
+      is_herbal_pharmacy: p.is_herbal_pharmacy,
+      is_animal_pharmacy: p.is_animal_pharmacy,
+      is_cross_employed: p.is_cross_employed,
+      has_ykiho: p.has_ykiho,
+      community_herbal_staff_reported: communityHerbalSet.has(p.id),
     }));
 
     return NextResponse.json({
-      data: rows,
+      data: pageRows,
       total,
       page,
       pageSize,
@@ -151,7 +142,7 @@ export async function GET(request: NextRequest) {
     });
   } catch (error) {
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Database query failed" },
+      { error: error instanceof Error ? error.message : "Catalog query failed" },
       { status: 500 }
     );
   }

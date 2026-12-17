@@ -268,6 +268,19 @@ def d1_upsert_pharmacies(client: D1Client, pharmacies: list[dict], batch_size: i
     existing_by_ykiho = {r["ykiho"]: r for r in existing_all if r.get("ykiho") and r.get("id")}
 
     for row in rows:
+        existing_same_id = existing_by_id.get(row.get("id"))
+        if existing_same_id:
+            # Preserve existing NMC operating hours if NMC API failed or omitted this pharmacy
+            hour_cols = (
+                "hours_mon", "hours_tue", "hours_wed", "hours_thu",
+                "hours_fri", "hours_sat", "hours_sun", "hours_hol",
+            )
+            if not row.get("nmc_id") and not any(row.get(c) for c in hour_cols):
+                if existing_same_id.get("nmc_id") or any(existing_same_id.get(c) for c in hour_cols):
+                    row["nmc_id"] = existing_same_id.get("nmc_id")
+                    for c in hour_cols:
+                        row[c] = existing_same_id.get(c)
+
         existing = existing_by_ykiho.get(row.get("ykiho"))
         if existing:
             if row.get("id") != existing.get("id"):

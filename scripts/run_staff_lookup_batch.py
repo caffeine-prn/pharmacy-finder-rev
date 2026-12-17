@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from load.sqlite_r2_client import LocalSqliteR2Client, export_public_r2_bundles
 from load.supabase_loader import (
     fetch_staff_lookup_due_candidates,
     get_client,
@@ -292,6 +293,19 @@ def main() -> int:
             "github_run_number": os.environ.get("GITHUB_RUN_NUMBER"),
         },
     )
+    if isinstance(client, LocalSqliteR2Client):
+        bundle_stats = export_public_r2_bundles(
+            client,
+            include_markers=bool(looked_up),
+            include_catalog=bool(looked_up),
+            include_staff=bool(looked_up),
+            include_sync_status=True,
+        )
+        flushed_bytes = client.flush(close=True)
+        log.info(
+            "Flushed R2 master SQLite and public bundles: "
+            f"db_gz={flushed_bytes:,} B, stats={bundle_stats}"
+        )
     log.info(
         "HIRA staff lookup batch completed: "
         f"{looked_up} pharmacies, {raw_rows} raw rows, {failed} errors"

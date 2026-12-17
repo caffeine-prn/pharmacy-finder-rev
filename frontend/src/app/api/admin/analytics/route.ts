@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { d1Query, parseJsonColumn } from "@/lib/d1";
 import { requireAdmin } from "@/lib/adminAuth";
+import { getPharmaciesByIds } from "@/lib/r2Data";
 
 export const dynamic = "force-dynamic";
 
@@ -70,13 +71,15 @@ export async function GET(request: NextRequest) {
     }
 
     const topPharmacyIds = topEntries(byPharmacy, 10).map((entry) => entry.key);
-    const pharmacies = topPharmacyIds.length
-      ? await d1Query<{ id: string; name: string; sido: string | null; sigungu: string | null }>(
-          `SELECT id, name, sido, sigungu FROM pharmacies WHERE id IN (${topPharmacyIds.map(() => "?").join(", ")})`,
-          topPharmacyIds
-        )
-      : [];
-    const pharmacyById = new Map(pharmacies.map((pharmacy) => [pharmacy.id, pharmacy]));
+    const catalogMap = topPharmacyIds.length
+      ? await getPharmaciesByIds(topPharmacyIds).catch(() => new Map())
+      : new Map();
+    const pharmacyById = new Map(
+      Array.from(catalogMap.entries()).map(([id, p]) => [
+        id,
+        { id: p.id, name: p.name, sido: p.sido, sigungu: p.sigungu },
+      ])
+    );
 
     return NextResponse.json({
       days,

@@ -1,5 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
-import { d1First, d1Query, d1Run, parseJsonColumn } from "@/lib/d1";
+import {
+  getCachedStaffRowsFromR2,
+  getPharmacyById,
+  getStaffOverride,
+  putStaffOverride,
+} from "@/lib/r2Data";
 
 export const maxDuration = 60;
 
@@ -288,52 +293,55 @@ interface PharmacyStaffMeta {
 
 async function fetchPharmacy(id: string) {
   try {
-    const pharmacy = await d1First<PharmacyStaffMeta>(
-      `SELECT id, name, ykiho, hira_staff_fetched_at, hira_staff_total_count
-       FROM pharmacies
-       WHERE id = ?`,
-      [id]
-    );
-    return { pharmacy, error: null as Error | null };
+    const pharmacy = await getPharmacyById(id);
+    return {
+      pharmacy: pharmacy
+        ? {
+            id: pharmacy.id,
+            name: pharmacy.name,
+            ykiho: pharmacy.ykiho,
+            hira_staff_fetched_at: pharmacy.hira_staff_fetched_at,
+            hira_staff_total_count: pharmacy.hira_staff_total_count,
+          }
+        : null,
+      error: null as Error | null,
+    };
   } catch (err) {
     return { pharmacy: null, error: err instanceof Error ? err : new Error(String(err)) };
   }
 }
 
-async function fetchCachedRows(ykiho: string) {
-  const data = await d1Query<{
-    ykiho: string;
-    pharmacy_name: string;
-    staff_type_code: string;
-    staff_type_name: string;
-    staff_count: number;
-    raw: unknown;
-    fetched_at: string | null;
-  }>(
-    `SELECT ykiho, pharmacy_name, staff_type_code, staff_type_name, staff_count, raw, fetched_at
-     FROM hira_staff_lookup_raw
-     WHERE ykiho = ?
-     ORDER BY staff_type_code ASC`,
-    [ykiho]
-  );
+async function fetchCachedRows(pharmacyId: string, ykiho: string) {
+  const [r2Cached, override] = await Promise.all([
+    getCachedStaffRowsFromR2(ykiho),
+    getStaffOverride(pharmacyId),
+  ]);
 
-  const rows = data.map((row) => ({
-    ykiho: row.ykiho,
-    pharmacy_name: row.pharmacy_name,
-    staff_type_code: row.staff_type_code,
-    staff_type_name: row.staff_type_name,
-    staff_count: Number(row.staff_count ?? 0),
-    raw: parseJsonColumn<Record<string, string>>(row.raw, {}),
-  })) as HiraStaffRow[];
+  if (
+    override &&
+    override.fetched_at &&
+    (!r2Cached.fetchedAt || override.fetched_at >= r2Cached.fetchedAt)
+  ) {
+    const rows: HiraStaffRow[] = (override.rows || []).map((row) => ({
+      ...row,
+      raw: {},
+    }));
+    return {
+      rows,
+      fetchedAt: override.fetched_at,
+      totalCount: Number(override.total_count ?? rows.length),
+    };
+  }
 
-  const fetchedAt =
-    data
-      .map((row) => row.fetched_at)
-      .filter((v): v is string => Boolean(v))
-      .sort()
-      .at(-1) || null;
-
-  return { rows, fetchedAt };
+  const rows: HiraStaffRow[] = r2Cached.rows.map((row) => ({
+    ...row,
+    raw: {},
+  }));
+  return {
+    rows,
+    fetchedAt: r2Cached.fetchedAt,
+    totalCount: rows.length,
+  };
 }
 
 function lookupPayload(args: {
@@ -385,14 +393,22 @@ export async function GET(
   }
 
   try {
-    const cached = await fetchCachedRows(pharmacy.ykiho);
-    const fetchedAt = pharmacy.hira_staff_fetched_at || cached.fetchedAt;
+    const cached = await fetchCachedRows(pharmacy.id, pharmacy.ykiho);
+    const fetchedAt =
+      cached.fetchedAt &&
+      (!pharmacy.hira_staff_fetched_at || cached.fetchedAt > pharmacy.hira_staff_fetched_at)
+        ? cached.fetchedAt
+        : pharmacy.hira_staff_fetched_at || cached.fetchedAt;
     return NextResponse.json(
       lookupPayload({
         pharmacyId: pharmacy.id,
         ykiho: pharmacy.ykiho,
         fetchedAt,
-        totalCount: pharmacy.hira_staff_total_count || cached.rows.length,
+        totalCount:
+          cached.fetchedAt &&
+          (!pharmacy.hira_staff_fetched_at || cached.fetchedAt >= pharmacy.hira_staff_fetched_at)
+            ? cached.totalCount
+            : pharmacy.hira_staff_total_count || cached.rows.length,
         rows: cached.rows,
         refreshed: false,
       })
@@ -433,33 +449,25 @@ export async function POST(
     );
   }
 
-  let cachedForCooldown: Awaited<ReturnType<typeof fetchCachedRows>> | null = null;
-  if (!pharmacy.hira_staff_fetched_at) {
-    cachedForCooldown = await fetchCachedRows(pharmacy.ykiho);
-  }
+  const cachedForCooldown = await fetchCachedRows(pharmacy.id, pharmacy.ykiho);
   const currentFetchedAt =
-    pharmacy.hira_staff_fetched_at || cachedForCooldown?.fetchedAt || null;
+    cachedForCooldown.fetchedAt &&
+    (!pharmacy.hira_staff_fetched_at || cachedForCooldown.fetchedAt > pharmacy.hira_staff_fetched_at)
+      ? cachedForCooldown.fetchedAt
+      : pharmacy.hira_staff_fetched_at || cachedForCooldown.fetchedAt || null;
   const refresh = getRefreshState(currentFetchedAt);
   if (!refresh.canRefresh) {
-    try {
-      const cached = cachedForCooldown || (await fetchCachedRows(pharmacy.ykiho));
-      return NextResponse.json(
-        lookupPayload({
-          pharmacyId: pharmacy.id,
-          ykiho: pharmacy.ykiho,
-          fetchedAt: currentFetchedAt,
-          totalCount: pharmacy.hira_staff_total_count || cached.rows.length,
-          rows: cached.rows,
-          refreshed: false,
-          message: "최근 인력 조회 후 24시간이 지나야 다시 갱신할 수 있습니다.",
-        })
-      );
-    } catch (err) {
-      return NextResponse.json(
-        { error: err instanceof Error ? err.message : "Cached staff lookup failed" },
-        { status: 500 }
-      );
-    }
+    return NextResponse.json(
+      lookupPayload({
+        pharmacyId: pharmacy.id,
+        ykiho: pharmacy.ykiho,
+        fetchedAt: currentFetchedAt,
+        totalCount: cachedForCooldown.totalCount || pharmacy.hira_staff_total_count || cachedForCooldown.rows.length,
+        rows: cachedForCooldown.rows,
+        refreshed: false,
+        message: "최근 인력 조회 후 24시간이 지나야 다시 갱신할 수 있습니다.",
+      })
+    );
   }
 
   const url = new URL(withServiceKey(apiKey));
@@ -486,75 +494,21 @@ export async function POST(
   const herbalPharmacistCount = sumStaff(rows, "072", "한약사");
 
   try {
-    for (const row of rows) {
-      await d1Run(
-        `INSERT INTO hira_staff_lookup_raw
-           (ykiho, staff_type_code, staff_type_name, staff_count, pharmacy_name, raw, fetched_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(ykiho, staff_type_code) DO UPDATE SET
-           staff_type_name = excluded.staff_type_name,
-           staff_count = excluded.staff_count,
-           pharmacy_name = excluded.pharmacy_name,
-           raw = excluded.raw,
-           fetched_at = excluded.fetched_at,
-           updated_at = excluded.updated_at`,
-        [
-          row.ykiho,
-          row.staff_type_code,
-          row.staff_type_name,
-          row.staff_count,
-          row.pharmacy_name || pharmacy.name,
-          JSON.stringify(row.raw || {}),
-          fetchedAt,
-          fetchedAt,
-        ]
-      );
-
-      await d1Run(
-        `INSERT INTO pharmacy_staff
-           (ykiho, pharmacy_name, staff_type_code, staff_type_name, staff_count, data_period, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'on_demand', ?)
-         ON CONFLICT(ykiho, staff_type_code) DO UPDATE SET
-           pharmacy_name = excluded.pharmacy_name,
-           staff_type_name = excluded.staff_type_name,
-           staff_count = excluded.staff_count,
-           data_period = 'on_demand',
-           updated_at = excluded.updated_at`,
-        [
-          row.ykiho,
-          row.pharmacy_name || pharmacy.name,
-          row.staff_type_code,
-          row.staff_type_name,
-          row.staff_count,
-          fetchedAt,
-        ]
-      );
-    }
-
-    await d1Run(
-      `UPDATE pharmacies
-       SET pharmacist_count = ?,
-           herbal_pharmacist_count = ?,
-           is_herbal_pharmacy = ?,
-           is_cross_employed = ?,
-           hira_staff_fetched_at = ?,
-           hira_staff_total_count = ?,
-           updated_at = ?
-       WHERE id = ?`,
-      [
-        pharmacistCount,
-        herbalPharmacistCount,
-        herbalPharmacistCount > 0 ? 1 : 0,
-        pharmacistCount > 0 && herbalPharmacistCount > 0 ? 1 : 0,
-        fetchedAt,
-        parsed.totalCount,
-        fetchedAt,
-        pharmacy.id,
-      ]
-    );
+    await putStaffOverride(pharmacy.id, {
+      pharmacy_id: pharmacy.id,
+      ykiho: pharmacy.ykiho,
+      fetched_at: fetchedAt,
+      total_count: parsed.totalCount,
+      pharmacist_count: pharmacistCount,
+      herbal_pharmacist_count: herbalPharmacistCount,
+      rows: publicRows(rows).map((row) => ({
+        ...row,
+        pharmacy_name: row.pharmacy_name || pharmacy.name,
+      })),
+    });
   } catch (err) {
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Database update failed" },
+      { error: err instanceof Error ? err.message : "R2 cache update failed" },
       { status: 500 }
     );
   }

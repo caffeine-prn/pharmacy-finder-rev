@@ -1,9 +1,16 @@
 // frontend/src/app/pharmacy/[id]/page.tsx
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
-import { d1First, d1Query, findNearbyPharmacies, normalizePharmacyRow } from "@/lib/d1";
+import { d1Query } from "@/lib/d1";
+import {
+  applyStaffOverrideToPharmacy,
+  findNearbyPharmaciesFromCatalog,
+  findSigunguFallbackFromCatalog,
+  getPharmacyById,
+  getStaffOverride,
+} from "@/lib/r2Data";
 import { PharmacyDetail } from "@/components/pharmacy/PharmacyDetail";
-import type { Pharmacy, NearbyPharmacy, PharmacyBadgeAssertion } from "@/lib/types";
+import type { NearbyPharmacy, PharmacyBadgeAssertion } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -12,12 +19,7 @@ interface PageProps {
 }
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
-  const data = await d1First<{
-    name: string;
-    address: string | null;
-    sido: string | null;
-    sigungu: string | null;
-  }>("SELECT name, address, sido, sigungu FROM pharmacies WHERE id = ?", [params.id]);
+  const data = await getPharmacyById(params.id);
 
   if (!data) return { title: "약국을 찾을 수 없습니다" };
 
@@ -32,20 +34,26 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 }
 
 export default async function PharmacyDetailPage({ params }: PageProps) {
-  const rawPharmacy = await d1First<Record<string, unknown>>(
-    "SELECT * FROM pharmacies WHERE id = ?",
-    [params.id]
-  );
+  const [basePharmacy, staffOverride, badgeAssertions] = await Promise.all([
+    getPharmacyById(params.id),
+    getStaffOverride(params.id),
+    d1Query<PharmacyBadgeAssertion>(
+      `SELECT * FROM pharmacy_badge_assertions
+       WHERE pharmacy_id = ? AND assertion_status = 'published'
+       ORDER BY confirmed_at DESC`,
+      [params.id]
+    ).catch(() => [] as PharmacyBadgeAssertion[]),
+  ]);
 
-  if (!rawPharmacy) {
+  if (!basePharmacy) {
     notFound();
   }
 
-  const pharmacy = normalizePharmacyRow(rawPharmacy) as Pharmacy;
+  const pharmacy = applyStaffOverrideToPharmacy(basePharmacy, staffOverride);
 
   let nearby: NearbyPharmacy[] = [];
   if (pharmacy.longitude && pharmacy.latitude) {
-    nearby = await findNearbyPharmacies(
+    nearby = await findNearbyPharmaciesFromCatalog(
       pharmacy.longitude,
       pharmacy.latitude,
       1000,
@@ -55,37 +63,8 @@ export default async function PharmacyDetailPage({ params }: PageProps) {
   }
 
   if (nearby.length === 0 && pharmacy.sigungu) {
-    const sigunguData = await d1Query<{
-      id: string;
-      name: string;
-      longitude: number | null;
-      latitude: number | null;
-    }>(
-      `SELECT id, name, longitude, latitude
-       FROM pharmacies
-       WHERE sigungu = ?
-         AND business_status = '영업/정상'
-         AND mois_closed_date IS NULL
-         AND id != ?
-       LIMIT 5`,
-      [pharmacy.sigungu, pharmacy.id]
-    );
-
-    nearby = sigunguData.map((p) => ({
-      id: p.id,
-      name: p.name,
-      longitude: p.longitude ?? 0,
-      latitude: p.latitude ?? 0,
-      distance_m: 0,
-    }));
+    nearby = await findSigunguFallbackFromCatalog(pharmacy.sigungu, pharmacy.id, 5);
   }
-
-  const badgeAssertions = await d1Query<PharmacyBadgeAssertion>(
-    `SELECT * FROM pharmacy_badge_assertions
-     WHERE pharmacy_id = ? AND assertion_status = 'published'
-     ORDER BY confirmed_at DESC`,
-    [pharmacy.id]
-  );
 
   return (
     <PharmacyDetail

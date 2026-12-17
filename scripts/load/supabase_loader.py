@@ -24,6 +24,7 @@ from load.d1_client import (
     d1_upsert_staff_lookup_result,
     is_d1_enabled,
 )
+from load.sqlite_r2_client import LocalSqliteR2Client, is_sqlite_r2_enabled
 from utils.redaction import redact_secrets
 
 
@@ -62,6 +63,8 @@ def _date_yyyymmdd_to_iso(value: str | None):
 
 
 def get_client():
+    if is_sqlite_r2_enabled():
+        return LocalSqliteR2Client()
     if is_d1_enabled():
         return D1Client()
     url = os.environ["SUPABASE_URL"]
