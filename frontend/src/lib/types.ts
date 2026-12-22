@@ -184,3 +184,13 @@ export interface PaginatedResponse<T> {
   pageSize: number;
   totalPages: number;
 }
+
+/** Recorded staff count change event for a pharmacy */
+export interface StaffHistoryEvent {
+  observed_at: string;
+  prev_pharmacist_count: number;
+  new_pharmacist_count: number;
+  prev_herbal_pharmacist_count: number;
+  new_herbal_pharmacist_count: number;
+  source: string;
+}

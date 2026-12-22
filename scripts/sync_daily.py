@@ -1058,12 +1058,14 @@ def main():
                     include_markers=False,
                     include_catalog=True,
                     include_staff=True,
+                    include_staff_history=True,
                     include_sync_status=False,
                 )
                 log.info(
-                    "  Uploaded R2 public catalog/staff bundles: "
+                    "  Uploaded R2 public catalog/staff/history bundles: "
                     f"catalog={bundle_stats.get('catalog_count', 0)} ({bundle_stats.get('catalog_bytes', 0):,} B), "
-                    f"staff={bundle_stats.get('staff_ykiho_count', 0)} ({bundle_stats.get('staff_bytes', 0):,} B)"
+                    f"staff={bundle_stats.get('staff_ykiho_count', 0)} ({bundle_stats.get('staff_bytes', 0):,} B), "
+                    f"history={bundle_stats.get('staff_history_events', 0)} ({bundle_stats.get('staff_history_bytes', 0):,} B)"
                 )
         stages.success(stage, count=len(marker_pharmacies), output_path=output_path)
     else:
@@ -1084,6 +1086,7 @@ def main():
                 include_markers=False,
                 include_catalog=False,
                 include_staff=False,
+                include_staff_history=False,
                 include_sync_status=True,
             )
             flushed_bytes = client.flush(close=True)

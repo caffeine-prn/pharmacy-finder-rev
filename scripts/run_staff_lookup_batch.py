@@ -299,6 +299,7 @@ def main() -> int:
             include_markers=bool(looked_up),
             include_catalog=bool(looked_up),
             include_staff=bool(looked_up),
+            include_staff_history=bool(looked_up),
             include_sync_status=True,
         )
         flushed_bytes = client.flush(close=True)

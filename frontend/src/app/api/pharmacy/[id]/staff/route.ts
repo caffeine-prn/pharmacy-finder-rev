@@ -2,9 +2,12 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   getCachedStaffRowsFromR2,
   getPharmacyById,
+  getStaffHistoryFromR2,
   getStaffOverride,
+  mergeStaffHistoryEvents,
   putStaffOverride,
 } from "@/lib/r2Data";
+import type { StaffHistoryEvent } from "@/lib/types";
 
 export const maxDuration = 60;
 
@@ -287,6 +290,8 @@ interface PharmacyStaffMeta {
   id: string;
   name: string;
   ykiho: string | null;
+  pharmacist_count: number;
+  herbal_pharmacist_count: number;
   hira_staff_fetched_at: string | null;
   hira_staff_total_count: number | null;
 }
@@ -300,6 +305,8 @@ async function fetchPharmacy(id: string) {
             id: pharmacy.id,
             name: pharmacy.name,
             ykiho: pharmacy.ykiho,
+            pharmacist_count: Number(pharmacy.pharmacist_count ?? 0),
+            herbal_pharmacist_count: Number(pharmacy.herbal_pharmacist_count ?? 0),
             hira_staff_fetched_at: pharmacy.hira_staff_fetched_at,
             hira_staff_total_count: pharmacy.hira_staff_total_count,
           }
@@ -312,10 +319,14 @@ async function fetchPharmacy(id: string) {
 }
 
 async function fetchCachedRows(pharmacyId: string, ykiho: string) {
-  const [r2Cached, override] = await Promise.all([
+  const [r2Cached, override, r2History] = await Promise.all([
     getCachedStaffRowsFromR2(ykiho),
     getStaffOverride(pharmacyId),
+    getStaffHistoryFromR2(ykiho).catch(() => [] as StaffHistoryEvent[]),
   ]);
+
+  const overrideHistory = override?.history_events || [];
+  const history = mergeStaffHistoryEvents(r2History, overrideHistory);
 
   if (
     override &&
@@ -330,6 +341,8 @@ async function fetchCachedRows(pharmacyId: string, ykiho: string) {
       rows,
       fetchedAt: override.fetched_at,
       totalCount: Number(override.total_count ?? rows.length),
+      history,
+      overrideHistory,
     };
   }
 
@@ -341,6 +354,8 @@ async function fetchCachedRows(pharmacyId: string, ykiho: string) {
     rows,
     fetchedAt: r2Cached.fetchedAt,
     totalCount: rows.length,
+    history,
+    overrideHistory,
   };
 }
 
@@ -351,6 +366,7 @@ function lookupPayload(args: {
   totalCount: number;
   rows: HiraStaffRow[];
   refreshed: boolean;
+  history?: StaffHistoryEvent[];
   message?: string;
 }) {
   const pharmacistCount = sumStaff(args.rows, "071", "약사");
@@ -369,6 +385,7 @@ function lookupPayload(args: {
     refreshed: args.refreshed,
     message: args.message,
     rows: publicRows(args.rows),
+    history: args.history || [],
   };
 }
 
@@ -410,6 +427,7 @@ export async function GET(
             ? cached.totalCount
             : pharmacy.hira_staff_total_count || cached.rows.length,
         rows: cached.rows,
+        history: cached.history,
         refreshed: false,
       })
     );
@@ -464,6 +482,7 @@ export async function POST(
         fetchedAt: currentFetchedAt,
         totalCount: cachedForCooldown.totalCount || pharmacy.hira_staff_total_count || cachedForCooldown.rows.length,
         rows: cachedForCooldown.rows,
+        history: cachedForCooldown.history,
         refreshed: false,
         message: "최근 인력 조회 후 24시간이 지나야 다시 갱신할 수 있습니다.",
       })
@@ -493,6 +512,34 @@ export async function POST(
   const pharmacistCount = sumStaff(rows, "071", "약사");
   const herbalPharmacistCount = sumStaff(rows, "072", "한약사");
 
+  const prevPharmacistCount = cachedForCooldown.rows.length
+    ? sumStaff(cachedForCooldown.rows, "071", "약사")
+    : pharmacy.pharmacist_count;
+  const prevHerbalCount = cachedForCooldown.rows.length
+    ? sumStaff(cachedForCooldown.rows, "072", "한약사")
+    : pharmacy.herbal_pharmacist_count;
+  const hadBaseline =
+    Boolean(currentFetchedAt) || prevPharmacistCount > 0 || prevHerbalCount > 0;
+
+  let nextOverrideHistory = [...cachedForCooldown.overrideHistory];
+  if (
+    hadBaseline &&
+    (prevPharmacistCount !== pharmacistCount || prevHerbalCount !== herbalPharmacistCount)
+  ) {
+    nextOverrideHistory = [
+      {
+        observed_at: fetchedAt,
+        prev_pharmacist_count: prevPharmacistCount,
+        new_pharmacist_count: pharmacistCount,
+        prev_herbal_pharmacist_count: prevHerbalCount,
+        new_herbal_pharmacist_count: herbalPharmacistCount,
+        source: "on_demand",
+      },
+      ...nextOverrideHistory,
+    ].slice(0, 20);
+  }
+  const mergedHistory = mergeStaffHistoryEvents(cachedForCooldown.history, nextOverrideHistory);
+
   try {
     await putStaffOverride(pharmacy.id, {
       pharmacy_id: pharmacy.id,
@@ -505,6 +552,7 @@ export async function POST(
         ...row,
         pharmacy_name: row.pharmacy_name || pharmacy.name,
       })),
+      history_events: nextOverrideHistory,
     });
   } catch (err) {
     return NextResponse.json(
@@ -520,6 +568,7 @@ export async function POST(
       fetchedAt,
       totalCount: parsed.totalCount,
       rows,
+      history: mergedHistory,
       refreshed: true,
     }),
   });

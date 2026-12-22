@@ -2,12 +2,22 @@ import { afterEach, expect, mock, test } from 'bun:test';
 import { NextRequest } from 'next/server';
 
 const writes = [];
-const pharmacy = { id: 'test-id', name: 'Test Pharmacy', ykiho: 'test-ykiho', hira_staff_fetched_at: null, hira_staff_total_count: null };
+const pharmacy = {
+  id: 'test-id',
+  name: 'Test Pharmacy',
+  ykiho: 'test-ykiho',
+  pharmacist_count: 1,
+  herbal_pharmacist_count: 0,
+  hira_staff_fetched_at: null,
+  hira_staff_total_count: null,
+};
 
 mock.module('@/lib/r2Data', () => ({
   getPharmacyById: async (id) => (id === pharmacy.id ? pharmacy : null),
   getCachedStaffRowsFromR2: async () => ({ rows: [], fetchedAt: null }),
+  getStaffHistoryFromR2: async () => [],
   getStaffOverride: async () => null,
+  mergeStaffHistoryEvents: (base = [], extra = []) => [...extra, ...base],
   putStaffOverride: async (id, payload) => {
     writes.push({ id, payload });
   },
@@ -34,10 +44,15 @@ async function requestWith(xml, status = 200) {
 }
 
 test('refresh uses the supported HIRA service and saves a valid zero result', async () => {
-  const { response, calledUrl } = await requestWith('<response><header><resultCode>00</resultCode></header><body><items></items><totalCount>0</totalCount></body></response>');
+  const { response, calledUrl, payload } = await requestWith('<response><header><resultCode>00</resultCode></header><body><items></items><totalCount>0</totalCount></body></response>');
   expect(calledUrl).toContain('/MadmDtlInfoService2.8/getEtcHstInfo2.8?');
   expect(response.status).toBe(200);
   expect(writes.length).toBe(1);
+  // Prior baseline pharmacist_count=1 changed to 0 -> recorded in history_events
+  expect(writes[0].payload.history_events.length).toBe(1);
+  expect(writes[0].payload.history_events[0].prev_pharmacist_count).toBe(1);
+  expect(writes[0].payload.history_events[0].new_pharmacist_count).toBe(0);
+  expect(payload.history.length).toBe(1);
 });
 
 test('upstream rejection never returns the raw response or writes zero staffing', async () => {

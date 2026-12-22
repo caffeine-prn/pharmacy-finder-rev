@@ -376,3 +376,76 @@ def test_sqlite_r2_client_roundtrip_and_public_bundle_exports(monkeypatch, tmp_p
     sync_json = json.loads(sync_raw.decode("utf-8"))
     assert len(sync_json["freshness"]) == 1
     assert len(sync_json["syncLogs"]) == 1
+
+
+def test_staff_history_records_only_real_transitions_and_backfills_archive(monkeypatch, tmp_path):
+    import load.sqlite_r2_client as sqlite_r2
+    from backfill_staff_history import extract_archive_transitions
+
+    stored = {}
+    monkeypatch.setenv("CF_API_TOKEN", "tok")
+    monkeypatch.setenv("CF_ACCOUNT_ID", "acct")
+    monkeypatch.setenv("STORAGE_BACKEND", "sqlite_r2")
+    monkeypatch.setattr(
+        r2_storage,
+        "upload_r2_bytes",
+        lambda bucket, key, data, content_type, cache_control=None, max_retries=3: (stored.__setitem__((bucket, key), data) or len(data)),
+    )
+    monkeypatch.setattr(r2_storage, "download_r2_bytes_optional", lambda b, k, max_retries=3: None)
+
+    client = sqlite_r2.LocalSqliteR2Client(db_path=tmp_path / "hist.db")
+    supabase_loader.upsert_pharmacies(
+        client,
+        [{
+            "id": "P1", "ykiho": "YK1", "name": "이력약국",
+            "sido": "서울", "sigungu": "강남구", "address": "서울", "road_address": "서울",
+            "phone": "02-000-0000", "business_status": "영업/정상", "business_status_code": "01",
+            "has_ykiho": True, "pharmacist_count": 0, "herbal_pharmacist_count": 0,
+        }],
+    )
+    # 1. Initial lookup from uninitialized 0,0 -> 1,0 should NOT emit spurious change
+    supabase_loader.upsert_staff_lookup_result(
+        client,
+        {"id": "P1", "ykiho": "YK1", "name": "이력약국"},
+        [{"ykiho": "YK1", "staff_type_code": "071", "staff_type_name": "약사", "staff_count": 1}],
+        total_count=1,
+        fetched_at="2026-12-20T00:00:00+00:00",
+    )
+    assert client.query("SELECT * FROM pharmacy_staff_history") == []
+
+    # 2. Subsequent real change 1,0 -> 2,1 MUST emit history + changelog
+    supabase_loader.upsert_staff_lookup_result(
+        client,
+        {"id": "P1", "ykiho": "YK1", "name": "이력약국"},
+        [
+            {"ykiho": "YK1", "staff_type_code": "071", "staff_type_name": "약사", "staff_count": 2},
+            {"ykiho": "YK1", "staff_type_code": "072", "staff_type_name": "한약사", "staff_count": 1},
+        ],
+        total_count=2,
+        fetched_at="2026-12-21T00:00:00+00:00",
+    )
+    hist = client.query("SELECT * FROM pharmacy_staff_history WHERE ykiho = 'YK1'")
+    assert len(hist) == 1
+    assert (hist[0]["prev_pharmacist_count"], hist[0]["new_pharmacist_count"]) == (1, 2)
+    assert (hist[0]["prev_herbal_pharmacist_count"], hist[0]["new_herbal_pharmacist_count"]) == (0, 1)
+
+    stats = sqlite_r2.export_public_r2_bundles(
+        client, include_markers=False, include_catalog=False, include_staff=False, include_sync_status=False, include_staff_history=True
+    )
+    assert stats["staff_history_events"] == 1
+    parsed = json.loads(gzip.decompress(stored[("pharmacy-finder-public", "staff-history.json.gz")]).decode("utf-8"))
+    assert parsed["by_ykiho"]["YK1"][0][:5] == ["2026-12-21T00:00:00+00:00", 1, 2, 0, 1]
+    client.close()
+
+    # 3. Archive trigger reconstruction preserves untouched staff type when only one code updates
+    archive_lines = [
+        json.dumps({"id": 1, "ykiho": "YK2", "pharmacy_name": "아카이브약국", "staff_type_code": "071", "staff_count": 2, "data_period": "2025.6", "observed_at": "2026-05-15T00:00:00+00:00"}),
+        json.dumps({"id": 2, "ykiho": "YK2", "pharmacy_name": "아카이브약국", "staff_type_code": "072", "staff_count": 1, "data_period": "2025.6", "observed_at": "2026-05-15T00:00:00+00:00"}),
+        # Same count different period -> ignored
+        json.dumps({"id": 3, "ykiho": "YK2", "pharmacy_name": "아카이브약국", "staff_type_code": "071", "staff_count": 2, "data_period": "on_demand", "observed_at": "2026-06-01T00:00:00+00:00"}),
+        # Only 071 changes 2 -> 3 while 072 stays 1
+        json.dumps({"id": 4, "ykiho": "YK2", "pharmacy_name": "아카이브약국", "staff_type_code": "071", "staff_count": 3, "data_period": "on_demand", "observed_at": "2026-07-01T00:00:00+00:00"}),
+    ]
+    evs = extract_archive_transitions(archive_lines, {"YK2": ("P2", "아카이브약국")})
+    assert len(evs) == 1
+    assert evs[0][3:7] == (2, 3, 1, 1)

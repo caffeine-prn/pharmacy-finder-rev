@@ -680,6 +680,37 @@ def d1_upsert_staff_lookup_result(
         int(r.get("staff_count") or 0) for r in rows
         if r.get("staff_type_code") == "072" or r.get("staff_type_name") == "한약사"
     )
+
+    prev_rows = client.query(
+        "SELECT id, name, pharmacist_count, herbal_pharmacist_count, hira_staff_fetched_at "
+        "FROM pharmacies WHERE id = ?",
+        [pharmacy["id"]],
+    )
+    if prev_rows:
+        prev = prev_rows[0]
+        old_p = int(prev.get("pharmacist_count") or 0)
+        old_h = int(prev.get("herbal_pharmacist_count") or 0)
+        had_baseline = bool(prev.get("hira_staff_fetched_at")) or old_p > 0 or old_h > 0
+        if had_baseline and (old_p != pharmacist_count or old_h != herbal_count):
+            pname = pharmacy.get("name") or prev.get("name") or ""
+            statements.append(
+                "INSERT OR IGNORE INTO pharmacy_staff_history "
+                "(pharmacy_id, ykiho, pharmacy_name, prev_pharmacist_count, new_pharmacist_count, "
+                "prev_herbal_pharmacist_count, new_herbal_pharmacist_count, source, observed_at) "
+                f"VALUES ({_sql_lit(pharmacy['id'])}, {_sql_lit(ykiho)}, {_sql_lit(pname)}, "
+                f"{old_p}, {pharmacist_count}, {old_h}, {herbal_count}, 'hira_staff_lookup', {_sql_lit(fetched_at)});"
+            )
+            diffs = {}
+            if old_p != pharmacist_count:
+                diffs["pharmacist_count"] = {"old": old_p, "new": pharmacist_count}
+            if old_h != herbal_count:
+                diffs["herbal_pharmacist_count"] = {"old": old_h, "new": herbal_count}
+            statements.append(
+                "INSERT INTO pharmacy_changelog (pharmacy_id, pharmacy_name, event_type, details, detected_at) "
+                f"VALUES ({_sql_lit(pharmacy['id'])}, {_sql_lit(pname)}, 'staff_changed', "
+                f"{_sql_lit(json.dumps(diffs, ensure_ascii=False))}, {_sql_lit(fetched_at)});"
+            )
+
     statements.append(
         "UPDATE pharmacies SET "
         f"pharmacist_count={pharmacist_count}, herbal_pharmacist_count={herbal_count}, "
@@ -720,7 +751,7 @@ def d1_detect_changes(
     max_change_log_rows: int = 2000,
 ) -> dict:
     existing_rows = client.query(
-        "SELECT id, name, pharmacist_count, herbal_pharmacist_count, "
+        "SELECT id, ykiho, name, pharmacist_count, herbal_pharmacist_count, "
         "hira_staff_fetched_at, is_animal_pharmacy, business_status, "
         "business_status_code, mois_closed_date FROM pharmacies"
     )
@@ -733,6 +764,8 @@ def d1_detect_changes(
     closed = active_existing_ids_set - new_ids_set
 
     changed = []
+    staff_history_rows = []
+    now = datetime.now(timezone.utc).isoformat()
     for p in new_pharmacies:
         pid = p["id"]
         if pid not in active_existing or pid in opened:
@@ -744,17 +777,26 @@ def d1_detect_changes(
             or str(p.get("hira_staff_fetched_at")) <= str(old.get("hira_staff_fetched_at"))
         )
         if not preserve_existing_staff:
-            if p.get("pharmacist_count", 0) != (old.get("pharmacist_count") or 0):
-                diffs["pharmacist_count"] = {"old": old.get("pharmacist_count", 0), "new": p.get("pharmacist_count", 0)}
-            if p.get("herbal_pharmacist_count", 0) != (old.get("herbal_pharmacist_count") or 0):
-                diffs["herbal_pharmacist_count"] = {"old": old.get("herbal_pharmacist_count", 0), "new": p.get("herbal_pharmacist_count", 0)}
+            old_p = int(old.get("pharmacist_count") or 0)
+            new_p = int(p.get("pharmacist_count") or 0)
+            old_h = int(old.get("herbal_pharmacist_count") or 0)
+            new_h = int(p.get("herbal_pharmacist_count") or 0)
+            if new_p != old_p:
+                diffs["pharmacist_count"] = {"old": old_p, "new": new_p}
+            if new_h != old_h:
+                diffs["herbal_pharmacist_count"] = {"old": old_h, "new": new_h}
+            yk = (p.get("ykiho") or old.get("ykiho") or "").strip()
+            had_baseline = bool(old.get("hira_staff_fetched_at")) or old_p > 0 or old_h > 0
+            if yk and had_baseline and (old_p != new_p or old_h != new_h):
+                staff_history_rows.append((
+                    pid, yk, p.get("name", ""), old_p, new_p, old_h, new_h, "daily_sync", now,
+                ))
         if bool(p.get("is_animal_pharmacy", False)) != bool(old.get("is_animal_pharmacy", False)):
             diffs["is_animal_pharmacy"] = {"old": bool(old.get("is_animal_pharmacy", False)), "new": bool(p.get("is_animal_pharmacy", False))}
         if diffs:
             changed.append({"id": pid, "name": p.get("name", ""), "diffs": diffs})
 
     new_by_id = {p["id"]: p.get("name", "") for p in new_pharmacies}
-    now = datetime.now(timezone.utc).isoformat()
     changelog_rows = []
     for pid in opened:
         changelog_rows.append((pid, new_by_id.get(pid, ""), "opened", None, now))
@@ -780,6 +822,16 @@ def d1_detect_changes(
             "INSERT INTO pharmacy_changelog (pharmacy_id, pharmacy_name, event_type, details, detected_at) VALUES "
             + ", ".join(vals) + ";"
         )
+    if not changed_changelog_skipped and staff_history_rows:
+        for i in range(0, len(staff_history_rows), 40):
+            chunk = staff_history_rows[i:i + 40]
+            vals = ["(" + ", ".join(_sql_lit(x) for x in r) + ")" for r in chunk]
+            statements.append(
+                "INSERT OR IGNORE INTO pharmacy_staff_history "
+                "(pharmacy_id, ykiho, pharmacy_name, prev_pharmacist_count, new_pharmacist_count, "
+                "prev_herbal_pharmacist_count, new_herbal_pharmacist_count, source, observed_at) VALUES "
+                + ", ".join(vals) + ";"
+            )
     if closed:
         closed_sorted = sorted(closed)
         for i in range(0, len(closed_sorted), 80):

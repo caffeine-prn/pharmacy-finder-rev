@@ -14,7 +14,9 @@ MOIS_CACHE_KEY = "mois/mois_facility_raw_latest.jsonl.gz"
 MASTER_DB_KEY = "master/pharmacy-finder.db.gz"
 CATALOG_JSON_GZ_KEY = "pharmacies-catalog.json.gz"
 STAFF_LOOKUP_JSON_GZ_KEY = "staff-lookup.json.gz"
+STAFF_HISTORY_JSON_GZ_KEY = "staff-history.json.gz"
 SYNC_STATUS_JSON_KEY = "sync-status.json"
+STAFF_HISTORY_ARCHIVE_KEY = "archive/pharmacy_staff_history_20261209.jsonl.gz"
 
 
 def r2_configured() -> bool:

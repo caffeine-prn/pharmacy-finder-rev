@@ -20,6 +20,7 @@ from load.d1_client import (
 from load.r2_storage import (
     CATALOG_JSON_GZ_KEY,
     MASTER_DB_KEY,
+    STAFF_HISTORY_JSON_GZ_KEY,
     STAFF_LOOKUP_JSON_GZ_KEY,
     SYNC_STATUS_JSON_KEY,
     download_master_sqlite,
@@ -235,6 +236,42 @@ def build_staff_lookup_payload(client: D1Client) -> dict:
     }
 
 
+def build_staff_history_payload(client: D1Client, max_per_pharmacy: int = 30) -> dict:
+    """Export per-ykiho staff count change history sorted newest-first."""
+    rows = client.query(
+        "SELECT ykiho, prev_pharmacist_count, new_pharmacist_count, "
+        "prev_herbal_pharmacist_count, new_herbal_pharmacist_count, source, observed_at "
+        "FROM pharmacy_staff_history "
+        "WHERE prev_pharmacist_count != new_pharmacist_count "
+        "   OR prev_herbal_pharmacist_count != new_herbal_pharmacist_count "
+        "ORDER BY ykiho ASC, observed_at DESC, id DESC"
+    )
+    by_ykiho: dict[str, list] = {}
+    event_count = 0
+    for row in rows:
+        yk = (row.get("ykiho") or "").strip()
+        if not yk:
+            continue
+        bucket = by_ykiho.setdefault(yk, [])
+        if len(bucket) >= max_per_pharmacy:
+            continue
+        bucket.append([
+            row.get("observed_at") or "",
+            int(row.get("prev_pharmacist_count") or 0),
+            int(row.get("new_pharmacist_count") or 0),
+            int(row.get("prev_herbal_pharmacist_count") or 0),
+            int(row.get("new_herbal_pharmacist_count") or 0),
+            row.get("source") or "hira_staff_lookup",
+        ])
+        event_count += 1
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "count": len(by_ykiho),
+        "event_count": event_count,
+        "by_ykiho": by_ykiho,
+    }
+
+
 def build_sync_status_payload(client: D1Client) -> dict:
     freshness = client.query(
         "SELECT source, last_sync, data_date, record_count, notes "
@@ -265,6 +302,7 @@ def export_public_r2_bundles(
     include_markers: bool = True,
     include_catalog: bool = True,
     include_staff: bool = True,
+    include_staff_history: bool = True,
     include_sync_status: bool = True,
 ) -> dict:
     """Export all public static JSON bundles from master DB to Cloudflare R2 public bucket."""
@@ -298,6 +336,12 @@ def export_public_r2_bundles(
         staff_payload = build_staff_lookup_payload(client)
         stats["staff_ykiho_count"] = staff_payload["count"]
         stats["staff_bytes"] = upload_public_gzip_json(staff_payload, STAFF_LOOKUP_JSON_GZ_KEY)
+
+    if include_staff_history and r2_configured():
+        history_payload = build_staff_history_payload(client)
+        stats["staff_history_pharmacies"] = history_payload["count"]
+        stats["staff_history_events"] = history_payload["event_count"]
+        stats["staff_history_bytes"] = upload_public_gzip_json(history_payload, STAFF_HISTORY_JSON_GZ_KEY)
 
     if include_sync_status and r2_configured():
         sync_status = build_sync_status_payload(client)

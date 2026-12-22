@@ -1,7 +1,7 @@
 // Cloudflare R2 public JSON + gzip catalog reader and on-demand override writer.
 // Replaces Cloudflare D1 for all public pharmacy reads, staff cache, and sync status.
 import { gunzipSync } from "zlib";
-import type { DataFreshness, NearbyPharmacy, Pharmacy } from "@/lib/types";
+import type { DataFreshness, NearbyPharmacy, Pharmacy, StaffHistoryEvent } from "@/lib/types";
 
 const DEFAULT_R2_PUBLIC_BASE_URL = "https://pub-a002cb2534a044ffaa2d3023be2b9453.r2.dev";
 const DEFAULT_R2_PUBLIC_BUCKET = "pharmacy-finder-public";
@@ -29,6 +29,16 @@ export interface StaffOverridePayload {
   pharmacist_count: number;
   herbal_pharmacist_count: number;
   rows: StaffLookupRow[];
+  history_events?: StaffHistoryEvent[];
+}
+
+type CompactStaffHistoryTuple = [string, number, number, number, number, string];
+
+export interface StaffHistoryCache {
+  generatedAt: string;
+  byYkiho: Record<string, CompactStaffHistoryTuple[]>;
+  etag: string | null;
+  loadedAt: number;
 }
 
 export interface PharmacyCatalog {
@@ -58,6 +68,9 @@ let catalogInFlight: Promise<PharmacyCatalog> | null = null;
 
 let staffCache: StaffLookupCache | null = null;
 let staffInFlight: Promise<StaffLookupCache> | null = null;
+
+let staffHistoryCache: StaffHistoryCache | null = null;
+let staffHistoryInFlight: Promise<StaffHistoryCache> | null = null;
 
 export function getR2PublicBaseUrl(): string {
   const explicit = (process.env.NEXT_PUBLIC_R2_PUBLIC_URL || "").trim().replace(/\/+$/, "");
@@ -239,6 +252,99 @@ export async function getCachedStaffRowsFromR2(ykiho: string): Promise<{
   }));
 
   return { rows, fetchedAt: entry.f || null };
+}
+
+async function fetchStaffHistoryFresh(
+  prev: StaffHistoryCache | null
+): Promise<StaffHistoryCache> {
+  const url = `${getR2PublicBaseUrl()}/staff-history.json.gz`;
+  const headers: Record<string, string> = {};
+  if (prev?.etag) {
+    headers["If-None-Match"] = prev.etag;
+  }
+
+  const res = await fetch(url, { headers, cache: "no-store" });
+  if (res.status === 304 && prev) {
+    prev.loadedAt = Date.now();
+    return prev;
+  }
+  if (!res.ok) {
+    if (prev) {
+      prev.loadedAt = Date.now();
+      return prev;
+    }
+    if (res.status === 404) {
+      return {
+        generatedAt: "",
+        byYkiho: {},
+        etag: null,
+        loadedAt: Date.now(),
+      };
+    }
+    throw new Error(`Failed to fetch R2 staff history cache: HTTP ${res.status}`);
+  }
+
+  const buf = Buffer.from(await res.arrayBuffer());
+  const parsed = decodeMaybeGzipJson<{
+    generated_at?: string;
+    by_ykiho?: Record<string, CompactStaffHistoryTuple[]>;
+  }>(buf);
+
+  const next: StaffHistoryCache = {
+    generatedAt: parsed.generated_at || "",
+    byYkiho: parsed.by_ykiho || {},
+    etag: res.headers.get("etag"),
+    loadedAt: Date.now(),
+  };
+  staffHistoryCache = next;
+  return next;
+}
+
+export async function getStaffHistoryFromR2(ykiho: string): Promise<StaffHistoryEvent[]> {
+  if (!ykiho) return [];
+  let cache = staffHistoryCache;
+  if (!cache || Date.now() - cache.loadedAt >= CACHE_TTL_MS) {
+    if (!staffHistoryInFlight) {
+      staffHistoryInFlight = fetchStaffHistoryFresh(staffHistoryCache).finally(() => {
+        staffHistoryInFlight = null;
+      });
+    }
+    cache = await staffHistoryInFlight;
+  }
+
+  const tuples = cache.byYkiho[ykiho];
+  if (!tuples || !tuples.length) return [];
+  return tuples.map(([observed_at, prev_p, new_p, prev_h, new_h, source]) => ({
+    observed_at,
+    prev_pharmacist_count: Number(prev_p ?? 0),
+    new_pharmacist_count: Number(new_p ?? 0),
+    prev_herbal_pharmacist_count: Number(prev_h ?? 0),
+    new_herbal_pharmacist_count: Number(new_h ?? 0),
+    source: source || "hira_staff_lookup",
+  }));
+}
+
+export function mergeStaffHistoryEvents(
+  baseEvents: StaffHistoryEvent[],
+  extraEvents?: StaffHistoryEvent[] | null
+): StaffHistoryEvent[] {
+  const seen = new Set<string>();
+  const merged: StaffHistoryEvent[] = [];
+  for (const ev of [...(extraEvents || []), ...(baseEvents || [])]) {
+    if (!ev || !ev.observed_at) continue;
+    if (
+      ev.prev_pharmacist_count === ev.new_pharmacist_count &&
+      ev.prev_herbal_pharmacist_count === ev.new_herbal_pharmacist_count
+    ) {
+      continue;
+    }
+    const key = `${ev.observed_at}|${ev.new_pharmacist_count}|${ev.new_herbal_pharmacist_count}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(ev);
+  }
+  merged.sort((a, b) => b.observed_at.localeCompare(a.observed_at));
+  return merged.slice(0, 30);
 }
 
 function getR2WriteConfig() {

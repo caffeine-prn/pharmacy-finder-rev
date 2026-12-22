@@ -117,6 +117,25 @@ CREATE TABLE IF NOT EXISTS pharmacy_changelog (
 CREATE INDEX IF NOT EXISTS idx_pharmacy_changelog_type_detected ON pharmacy_changelog (event_type, detected_at);
 CREATE INDEX IF NOT EXISTS idx_pharmacy_changelog_pharmacy ON pharmacy_changelog (pharmacy_id);
 
+CREATE TABLE IF NOT EXISTS pharmacy_staff_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  pharmacy_id TEXT,
+  ykiho TEXT NOT NULL,
+  pharmacy_name TEXT,
+  prev_pharmacist_count INTEGER NOT NULL,
+  new_pharmacist_count INTEGER NOT NULL,
+  prev_herbal_pharmacist_count INTEGER NOT NULL,
+  new_herbal_pharmacist_count INTEGER NOT NULL,
+  source TEXT NOT NULL DEFAULT 'hira_staff_lookup',
+  observed_at TEXT NOT NULL,
+  UNIQUE (ykiho, observed_at, new_pharmacist_count, new_herbal_pharmacist_count)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pharmacy_staff_history_ykiho_observed
+  ON pharmacy_staff_history (ykiho, observed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pharmacy_staff_history_pharmacy_observed
+  ON pharmacy_staff_history (pharmacy_id, observed_at DESC);
+
 CREATE TABLE IF NOT EXISTS data_freshness (
   source TEXT PRIMARY KEY,
   last_sync TEXT,

@@ -9,7 +9,7 @@ import {
 } from "@phosphor-icons/react";
 import { formatKstDateTime } from "@/lib/datetime";
 import { trackAnalyticsEvent } from "@/lib/analytics";
-import type { Pharmacy } from "@/lib/types";
+import type { Pharmacy, StaffHistoryEvent } from "@/lib/types";
 
 interface HiraStaffLookupProps {
   pharmacy: Pharmacy;
@@ -33,7 +33,43 @@ type LookupResult = {
   refreshed: boolean;
   message?: string;
   rows: LookupRow[];
+  history?: StaffHistoryEvent[];
 };
+
+function formatHistoryDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso.slice(0, 10);
+  return new Intl.DateTimeFormat("ko-KR", {
+    timeZone: "Asia/Seoul",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+function formatDeltaBadge(label: string, prev: number, next: number, isHerbal: boolean) {
+  const diff = next - prev;
+  const sign = diff > 0 ? `+${diff}` : `${diff}`;
+  const tone = isHerbal
+    ? diff > 0
+      ? "bg-rose-50 text-rose-700 border-rose-200"
+      : "bg-zinc-100 text-zinc-600 border-zinc-200"
+    : diff > 0
+      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+      : "bg-amber-50 text-amber-700 border-amber-200";
+  return (
+    <span
+      key={`${label}-${prev}-${next}`}
+      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] font-medium ${tone}`}
+    >
+      <span className="font-sans">{label}</span>
+      <span>
+        {prev}→{next}
+      </span>
+      <span className="opacity-80">({sign})</span>
+    </span>
+  );
+}
 
 export function HiraStaffLookup({ pharmacy }: HiraStaffLookupProps) {
   const [loading, setLoading] = useState(false);
@@ -52,6 +88,8 @@ export function HiraStaffLookup({ pharmacy }: HiraStaffLookupProps) {
       : null
   );
   const [error, setError] = useState<string | null>(null);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [showAllHistory, setShowAllHistory] = useState(false);
 
   useEffect(() => {
     let ignore = false;
@@ -65,7 +103,10 @@ export function HiraStaffLookup({ pharmacy }: HiraStaffLookupProps) {
         });
         const payload = await response.json();
         if (!response.ok) return;
-        if (!ignore) setResult(payload);
+        if (!ignore) {
+          setResult(payload);
+          setHistoryLoaded(true);
+        }
       } catch {
         // Cached lookup is informational; leave the panel usable even if it fails.
       }
@@ -216,6 +257,68 @@ export function HiraStaffLookup({ pharmacy }: HiraStaffLookupProps) {
             HIRA 원천 항목은 저장된 요약값으로 표시 중입니다.
           </p>
         ) : null}
+
+        {historyLoaded && (
+          <div className="pt-1 border-t border-zinc-100">
+            <div className="mb-2 flex items-center justify-between">
+              <p className="text-xs font-medium text-zinc-500">인력 변경 이력</p>
+              {result?.history && result.history.length > 0 && (
+                <span className="text-[11px] font-mono text-zinc-400">
+                  {result.history.length}건
+                </span>
+              )}
+            </div>
+            {result?.history && result.history.length > 0 ? (
+              <div className="space-y-2">
+                <div className="divide-y divide-zinc-100 overflow-hidden rounded-lg border border-zinc-100">
+                  {(showAllHistory ? result.history : result.history.slice(0, 5)).map(
+                    (ev, idx) => (
+                      <div
+                        key={`${ev.observed_at}-${ev.new_pharmacist_count}-${ev.new_herbal_pharmacist_count}-${idx}`}
+                        className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
+                      >
+                        <span className="font-mono text-zinc-500">
+                          {formatHistoryDate(ev.observed_at)}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {ev.prev_pharmacist_count !== ev.new_pharmacist_count &&
+                            formatDeltaBadge(
+                              "약사",
+                              ev.prev_pharmacist_count,
+                              ev.new_pharmacist_count,
+                              false
+                            )}
+                          {ev.prev_herbal_pharmacist_count !== ev.new_herbal_pharmacist_count &&
+                            formatDeltaBadge(
+                              "한약사",
+                              ev.prev_herbal_pharmacist_count,
+                              ev.new_herbal_pharmacist_count,
+                              true
+                            )}
+                        </div>
+                      </div>
+                    )
+                  )}
+                </div>
+                {result.history.length > 5 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllHistory((v) => !v)}
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 py-1.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100"
+                  >
+                    {showAllHistory
+                      ? "접기"
+                      : `이전 이력 ${result.history.length - 5}건 더보기`}
+                  </button>
+                )}
+              </div>
+            ) : (
+              <p className="rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-400">
+                기록된 인력 변동 이력이 없습니다.
+              </p>
+            )}
+          </div>
+        )}
       </div>
 
       {loading && (
