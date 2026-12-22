@@ -13,6 +13,10 @@ on:
         description: Minimum age in days for existing staff records
         type: number
         default: 14
+      herbal_refresh_days:
+        description: Shorter refresh cycle in days for herbal/cross-employed pharmacies
+        type: number
+        default: 5
 
 concurrency:
   group: pharmacy-finder-master-db
@@ -45,6 +49,7 @@ jobs:
           CF_R2_BACKUP_BUCKET: pharmacy-finder-backups
           STAFF_LOOKUP_LIMIT: ${{ inputs.limit || 2000 }}
           STAFF_LOOKUP_REFRESH_DAYS: ${{ inputs.refresh_days || 14 }}
+          STAFF_LOOKUP_HERBAL_REFRESH_DAYS: ${{ inputs.herbal_refresh_days || 5 }}
           STAFF_LOOKUP_DELAY_SECONDS: "0.5"
           STAFF_LOOKUP_TIMEOUT_SECONDS: "45"
           STAFF_LOOKUP_MAX_RETRIES: "3"

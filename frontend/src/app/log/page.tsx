@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft,
   CheckCircle,
@@ -13,6 +13,7 @@ import {
   WarningCircle,
 } from "@phosphor-icons/react";
 import { formatKstDateTime } from "@/lib/datetime";
+import { StaffChangeMonitor } from "@/components/log/StaffChangeMonitor";
 
 function cleanPublicUrl(raw: string | undefined, fallback: string) {
   if (!raw) return fallback;
@@ -121,11 +122,32 @@ interface MarkersSummary {
 const numberFormat = new Intl.NumberFormat("ko-KR");
 
 export default function LogPage() {
+  const [activeTab, setActiveTab] = useState<"sync" | "staff">("sync");
+  const [herbalChangeCount, setHerbalChangeCount] = useState<number | null>(null);
   const [syncLog, setSyncLog] = useState<SyncLog | null>(null);
   const [markers, setMarkers] = useState<MarkersSummary | null>(null);
   const [dbEvents, setDbEvents] = useState<DbSyncEvent[]>([]);
   const [freshness, setFreshness] = useState<FreshnessRow[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("tab") === "staff") {
+      setActiveTab("staff");
+    }
+  }, []);
+
+  const handleTabChange = (tab: "sync" | "staff") => {
+    setActiveTab(tab);
+    const url = new URL(window.location.href);
+    if (tab === "staff") url.searchParams.set("tab", "staff");
+    else url.searchParams.delete("tab");
+    window.history.replaceState({}, "", url.toString());
+  };
+
+  const handleStaffSummary = useCallback((summary: { herbal_all: number }) => {
+    setHerbalChangeCount(summary.herbal_all);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -204,18 +226,56 @@ export default function LogPage() {
               지도 돌아가기
             </Link>
             <h1 className="text-2xl font-semibold tracking-normal text-zinc-950">
-              데이터 동기화 로그
+              운영 로그 · 인력 변동 모니터링
             </h1>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-zinc-600">
-              약국 목록이 언제 생성됐고, 자동 동기화가 어느 단계까지 갔는지 확인하는 운영용 페이지입니다.
+              자동 동기화 실행 상태와 전국 약국(특히 한약사·교차고용 약국)의 인력 변동 내역을 확인합니다.
             </p>
           </div>
           <div className="rounded-md border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-500">
-            정기 실행: 매일 12:00 KST
+            일일 동기화 12:23 KST · 인력 조회 02:17 KST (한약사 5일 주기)
           </div>
         </header>
 
-        {loadError ? (
+        <nav className="mb-5 flex gap-2 border-b border-zinc-200 pb-3">
+          <button
+            type="button"
+            onClick={() => handleTabChange("staff")}
+            className={`inline-flex items-center gap-2 rounded-md px-3.5 py-2 text-sm font-semibold transition-colors ${
+              activeTab === "staff"
+                ? "bg-zinc-900 text-white"
+                : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100"
+            }`}
+          >
+            <span>인력 변동 모니터링</span>
+            {herbalChangeCount !== null && (
+              <span
+                className={`rounded-full px-1.5 py-0.5 font-mono text-[11px] ${
+                  activeTab === "staff"
+                    ? "bg-white/20 text-white"
+                    : "bg-rose-50 text-rose-700"
+                }`}
+              >
+                {numberFormat.format(herbalChangeCount)}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleTabChange("sync")}
+            className={`inline-flex items-center gap-2 rounded-md px-3.5 py-2 text-sm font-semibold transition-colors ${
+              activeTab === "sync"
+                ? "bg-zinc-900 text-white"
+                : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100"
+            }`}
+          >
+            동기화 운영 로그
+          </button>
+        </nav>
+
+        {activeTab === "staff" ? (
+          <StaffChangeMonitor onSummaryLoaded={handleStaffSummary} />
+        ) : loadError ? (
           <div className="rounded-md border border-rose-200 bg-rose-50 p-4 text-sm text-rose-700">
             {loadError}
           </div>

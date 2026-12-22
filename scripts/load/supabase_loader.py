@@ -408,10 +408,15 @@ def fetch_staff_lookup_due_candidates(
     client,
     limit: int,
     refresh_days: int = 1,
+    herbal_refresh_days: int | None = None,
 ) -> list[dict]:
     if isinstance(client, D1Client):
         return d1_fetch_staff_lookup_due_candidates(
-            client, limit=limit, refresh_days=refresh_days, parse_timestamp=_parse_timestamp
+            client,
+            limit=limit,
+            refresh_days=refresh_days,
+            parse_timestamp=_parse_timestamp,
+            herbal_refresh_days=herbal_refresh_days,
         )
     """Find active ykiho pharmacies due for rolling HIRA staff lookup.
 
@@ -423,7 +428,10 @@ def fetch_staff_lookup_due_candidates(
     This keeps newly opened and herbal/cross-employed pharmacies fresh on the
     configured refresh cadence while cycling through all remaining pharmacies.
     """
-    cutoff = datetime.now(timezone.utc) - timedelta(days=refresh_days)
+    now = datetime.now(timezone.utc)
+    general_cutoff = now - timedelta(days=refresh_days)
+    herbal_days = refresh_days if herbal_refresh_days is None else herbal_refresh_days
+    herbal_cutoff = now - timedelta(days=herbal_days)
     candidates = []
     offset = 0
     while True:
@@ -459,14 +467,19 @@ def fetch_staff_lookup_due_candidates(
         row["id"]: _parse_timestamp(row.get("hira_staff_fetched_at")) or fallback.get(row["ykiho"])
         for row in candidates
     }
-    candidates = [row for row in candidates if effective[row["id"]] is None or effective[row["id"]] <= cutoff]
-
     def _is_herbal_priority(row: dict) -> bool:
         return (
             bool(row.get("is_herbal_pharmacy"))
             or bool(row.get("is_cross_employed"))
             or int(row.get("herbal_pharmacist_count") or 0) > 0
         )
+
+    candidates = [
+        row
+        for row in candidates
+        if effective[row["id"]] is None
+        or effective[row["id"]] <= (herbal_cutoff if _is_herbal_priority(row) else general_cutoff)
+    ]
 
     candidates.sort(
         key=lambda row: (

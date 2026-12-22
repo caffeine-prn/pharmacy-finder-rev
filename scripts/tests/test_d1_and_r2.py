@@ -449,3 +449,22 @@ def test_staff_history_records_only_real_transitions_and_backfills_archive(monke
     evs = extract_archive_transitions(archive_lines, {"YK2": ("P2", "아카이브약국")})
     assert len(evs) == 1
     assert evs[0][3:7] == (2, 3, 1, 1)
+
+    # 4. 2025.6 baseline comparison catches missed herbal->cross and pre-archive shifts
+    from backfill_staff_history import extract_2025_baseline_transitions
+    baseline_evs = extract_2025_baseline_transitions(
+        {"YK2": (1, 1), "YK3": (0, 1), "YK4": (1, 0)},
+        {
+            "YK2": {"id": "P2", "name": "아카이브약국", "pharmacist_count": 3, "herbal_pharmacist_count": 1, "hira_staff_fetched_at": "2026-12-01T00:00:00+00:00"},
+            "YK3": {"id": "P3", "name": "신규교차약국", "pharmacist_count": 1, "herbal_pharmacist_count": 1, "hira_staff_fetched_at": "2026-09-01T00:00:00+00:00"},
+            "YK4": {"id": "P4", "name": "미조회약국", "pharmacist_count": 0, "herbal_pharmacist_count": 0, "hira_staff_fetched_at": None},
+        },
+        evs,
+    )
+    by_yk = {e[1]: e for e in baseline_evs}
+    # YK2 changed 1->2 before archive's 2->3
+    assert by_yk["YK2"][3:7] == (1, 2, 1, 1)
+    # YK3 changed (0,1)->(1,1) with no archive event
+    assert by_yk["YK3"][3:7] == (0, 1, 1, 1)
+    # YK4 unqueried 0,0 is skipped (no false drop)
+    assert "YK4" not in by_yk

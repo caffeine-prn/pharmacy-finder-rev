@@ -17,6 +17,7 @@ const JOB_CONFIG: Record<string, { workflow: string; defaultInputs: Record<strin
     defaultInputs: {
       limit: "2000",
       refresh_days: "14",
+      herbal_refresh_days: "5",
     },
   },
 };

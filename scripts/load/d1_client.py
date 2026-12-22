@@ -484,6 +484,7 @@ def d1_fetch_staff_lookup_due_candidates(
     limit: int,
     refresh_days: int = 1,
     parse_timestamp=None,
+    herbal_refresh_days: int | None = None,
 ) -> list[dict]:
     def _parse_ts(value) -> datetime | None:
         if not value:
@@ -495,7 +496,10 @@ def d1_fetch_staff_lookup_due_candidates(
         except ValueError:
             return None
 
-    cutoff = datetime.now(timezone.utc) - timedelta(days=refresh_days)
+    now = datetime.now(timezone.utc)
+    general_cutoff = now - timedelta(days=refresh_days)
+    herbal_days = refresh_days if herbal_refresh_days is None else herbal_refresh_days
+    herbal_cutoff = now - timedelta(days=herbal_days)
     rows = client.query(
         "SELECT id, name, ykiho, open_date, mois_license_date, hira_open_date, "
         "hira_staff_fetched_at, business_status, mois_closed_date, has_ykiho, "
@@ -526,7 +530,15 @@ def d1_fetch_staff_lookup_due_candidates(
     for r in candidates:
         ts = _parse_ts(r.get("hira_staff_fetched_at"))
         effective[r["id"]] = ts or fallback.get(r["ykiho"])
-    candidates = [r for r in candidates if effective[r["id"]] is None or effective[r["id"]] <= cutoff]
+
+    def _is_due(row: dict) -> bool:
+        ts = effective[row["id"]]
+        if ts is None:
+            return True
+        cutoff = herbal_cutoff if _is_herbal_priority_row(row) else general_cutoff
+        return ts <= cutoff
+
+    candidates = [r for r in candidates if _is_due(r)]
     candidates.sort(
         key=lambda r: (
             0 if effective[r["id"]] is None else (1 if _is_herbal_priority_row(r) else 2),

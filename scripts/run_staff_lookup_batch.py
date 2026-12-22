@@ -110,6 +110,7 @@ def main() -> int:
 
     limit = _int_env("STAFF_LOOKUP_LIMIT", 5000)
     refresh_days = _int_env("STAFF_LOOKUP_REFRESH_DAYS", 1)
+    herbal_refresh_days = _int_env("STAFF_LOOKUP_HERBAL_REFRESH_DAYS", 5)
     delay = _float_env("STAFF_LOOKUP_DELAY_SECONDS", 0.5)
     timeout = _float_env("STAFF_LOOKUP_TIMEOUT_SECONDS", DEFAULT_STAFF_TIMEOUT_SECONDS)
     max_retries = _int_env("STAFF_LOOKUP_MAX_RETRIES", DEFAULT_STAFF_MAX_RETRIES)
@@ -120,16 +121,23 @@ def main() -> int:
     fail_on_error = _bool_env("STAFF_LOOKUP_FAIL_ON_ERROR", False)
     stages = StageLog()
 
-    stage = stages.start("fetch_candidates", "대상 약국 선정", limit=limit, refresh_days=refresh_days)
+    stage = stages.start(
+        "fetch_candidates",
+        "대상 약국 선정",
+        limit=limit,
+        refresh_days=refresh_days,
+        herbal_refresh_days=herbal_refresh_days,
+    )
     client = get_client()
     candidates = fetch_staff_lookup_due_candidates(
         client,
         limit=limit,
         refresh_days=refresh_days,
+        herbal_refresh_days=herbal_refresh_days,
     )
     log.info(
         "HIRA staff lookup batch candidates: "
-        f"{len(candidates)} (limit={limit}, refresh_days={refresh_days})"
+        f"{len(candidates)} (limit={limit}, refresh_days={refresh_days}, herbal_refresh_days={herbal_refresh_days})"
     )
     stages.success(stage, count=len(candidates))
 
@@ -257,7 +265,7 @@ def main() -> int:
         stages.success(stage, count=looked_up, raw_rows=raw_rows)
 
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    notes = f"limit={limit}; refresh_days={refresh_days}; failed={failed}"
+    notes = f"limit={limit}; refresh_days={refresh_days}; herbal_refresh_days={herbal_refresh_days}; failed={failed}"
     if stopped_reason:
         notes += f"; stopped_reason={stopped_reason}"
     stage = stages.start("write_logs", "신선도/운영 로그 저장")
@@ -284,6 +292,7 @@ def main() -> int:
             "unprocessed": len(candidates) - looked_up - failed,
             "limit": limit,
             "refresh_days": refresh_days,
+            "herbal_refresh_days": herbal_refresh_days,
             "delay_seconds": delay,
             "timeout_seconds": timeout,
             "max_retries": max_retries,

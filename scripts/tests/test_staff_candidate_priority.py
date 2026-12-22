@@ -134,3 +134,35 @@ def test_three_tier_priority_orders_unseen_then_herbal_due_then_general_due():
         'herbal-due',
         'general-oldest',
     ]
+
+
+def test_herbal_refresh_days_rechecks_herbal_sooner_than_general():
+    now = datetime.now(timezone.utc)
+    six_days_ago = (now - timedelta(days=6)).isoformat()
+    two_days_ago = (now - timedelta(days=2)).isoformat()
+    rows = [
+        pharmacy('general-6d', six_days_ago),
+        pharmacy('herbal-6d', six_days_ago, herbal=True),
+        pharmacy('cross-6d', six_days_ago, cross=True),
+        pharmacy('herbal-2d', two_days_ago, herbal=True),
+    ]
+    supa_result = fetch_staff_lookup_due_candidates(
+        Client(rows), limit=10, refresh_days=14, herbal_refresh_days=5
+    )
+    assert [r['ykiho'] for r in supa_result] == ['cross-6d', 'herbal-6d']
+
+    d1_rows = [
+        {
+            **r,
+            'has_ykiho': 1,
+            'is_herbal_pharmacy': 1 if r['is_herbal_pharmacy'] else 0,
+            'is_cross_employed': 1 if r['is_cross_employed'] else 0,
+            'business_status': '영업중',
+            'mois_closed_date': None,
+        }
+        for r in rows
+    ]
+    d1_result = d1_fetch_staff_lookup_due_candidates(
+        FakeD1Client(d1_rows), limit=10, refresh_days=14, herbal_refresh_days=5
+    )
+    assert [r['ykiho'] for r in d1_result] == ['cross-6d', 'herbal-6d']

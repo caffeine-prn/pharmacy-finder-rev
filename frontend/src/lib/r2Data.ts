@@ -45,6 +45,7 @@ export interface PharmacyCatalog {
   generatedAt: string;
   list: Pharmacy[];
   byId: Map<string, Pharmacy>;
+  byYkiho: Map<string, Pharmacy>;
   activeList: Pharmacy[];
   etag: string | null;
   loadedAt: number;
@@ -132,9 +133,13 @@ async function fetchCatalogFresh(prev: PharmacyCatalog | null): Promise<Pharmacy
 
   const list = (parsed.pharmacies || []).map(normalizeCatalogPharmacy);
   const byId = new Map<string, Pharmacy>();
+  const byYkiho = new Map<string, Pharmacy>();
   const activeList: Pharmacy[] = [];
   for (const p of list) {
     byId.set(p.id, p);
+    if (p.ykiho) {
+      byYkiho.set(p.ykiho, p);
+    }
     if (p.business_status === "영업/정상" && !p.mois_closed_date) {
       activeList.push(p);
     }
@@ -144,6 +149,7 @@ async function fetchCatalogFresh(prev: PharmacyCatalog | null): Promise<Pharmacy
     generatedAt: parsed.generated_at || "",
     list,
     byId,
+    byYkiho,
     activeList,
     etag: res.headers.get("etag"),
     loadedAt: Date.now(),
@@ -300,18 +306,21 @@ async function fetchStaffHistoryFresh(
   return next;
 }
 
+export async function getStaffHistoryCache(): Promise<StaffHistoryCache> {
+  if (staffHistoryCache && Date.now() - staffHistoryCache.loadedAt < CACHE_TTL_MS) {
+    return staffHistoryCache;
+  }
+  if (!staffHistoryInFlight) {
+    staffHistoryInFlight = fetchStaffHistoryFresh(staffHistoryCache).finally(() => {
+      staffHistoryInFlight = null;
+    });
+  }
+  return staffHistoryInFlight;
+}
+
 export async function getStaffHistoryFromR2(ykiho: string): Promise<StaffHistoryEvent[]> {
   if (!ykiho) return [];
-  let cache = staffHistoryCache;
-  if (!cache || Date.now() - cache.loadedAt >= CACHE_TTL_MS) {
-    if (!staffHistoryInFlight) {
-      staffHistoryInFlight = fetchStaffHistoryFresh(staffHistoryCache).finally(() => {
-        staffHistoryInFlight = null;
-      });
-    }
-    cache = await staffHistoryInFlight;
-  }
-
+  const cache = await getStaffHistoryCache();
   const tuples = cache.byYkiho[ykiho];
   if (!tuples || !tuples.length) return [];
   return tuples.map(([observed_at, prev_p, new_p, prev_h, new_h, source]) => ({

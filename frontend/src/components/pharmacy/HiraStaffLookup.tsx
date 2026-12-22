@@ -277,8 +277,13 @@ export function HiraStaffLookup({ pharmacy }: HiraStaffLookupProps) {
                         key={`${ev.observed_at}-${ev.new_pharmacist_count}-${ev.new_herbal_pharmacist_count}-${idx}`}
                         className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
                       >
-                        <span className="font-mono text-zinc-500">
-                          {formatHistoryDate(ev.observed_at)}
+                        <span className="inline-flex items-center gap-1.5 font-mono text-zinc-500">
+                          <span>{formatHistoryDate(ev.observed_at)}</span>
+                          {ev.source === "csv_2025_06_baseline" && (
+                            <span className="rounded bg-zinc-100 px-1 py-0.5 font-sans text-[10px] text-zinc-500">
+                              2025.6 대비
+                            </span>
+                          )}
                         </span>
                         <div className="flex flex-wrap items-center gap-1.5">
                           {ev.prev_pharmacist_count !== ev.new_pharmacist_count &&
