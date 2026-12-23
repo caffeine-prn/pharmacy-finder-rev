@@ -501,9 +501,10 @@ def d1_fetch_staff_lookup_due_candidates(
     herbal_days = refresh_days if herbal_refresh_days is None else herbal_refresh_days
     herbal_cutoff = now - timedelta(days=herbal_days)
     rows = client.query(
-        "SELECT id, name, ykiho, open_date, mois_license_date, hira_open_date, "
+        "SELECT id, name, ykiho, sido, sigungu, address, road_address, phone, "
+        "longitude, latitude, open_date, mois_license_date, hira_open_date, "
         "hira_staff_fetched_at, business_status, mois_closed_date, has_ykiho, "
-        "is_herbal_pharmacy, is_cross_employed, herbal_pharmacist_count "
+        "is_herbal_pharmacy, is_cross_employed, pharmacist_count, herbal_pharmacist_count "
         "FROM pharmacies WHERE has_ykiho = 1 AND mois_closed_date IS NULL ORDER BY id"
     )
     candidates = [
@@ -654,16 +655,26 @@ def d1_upsert_staff_lookup_result(
     rows: list[dict],
     total_count: int,
     fetched_at: str | None = None,
+    new_ykiho: str | None = None,
 ) -> int:
     fetched_at = fetched_at or datetime.now(timezone.utc).isoformat()
-    ykiho = pharmacy["ykiho"]
+    old_ykiho = pharmacy["ykiho"]
+    target_ykiho = (new_ykiho or old_ykiho or "").strip()
+    ykiho_changed = bool(new_ykiho and old_ykiho and target_ykiho != old_ykiho)
     statements = []
+
+    # Always remove stale raw/staff rows for this ykiho so zero-result or removed
+    # staff types (e.g., pharmacist/herbal leaving) never linger as zombie rows.
+    for yk_clean in ({old_ykiho, target_ykiho} - {None, ""}):
+        statements.append(f"DELETE FROM hira_staff_lookup_raw WHERE ykiho={_sql_lit(yk_clean)};")
+        statements.append(f"DELETE FROM pharmacy_staff WHERE ykiho={_sql_lit(yk_clean)};")
+
     raw_count = 0
     for row in rows:
         code = row.get("staff_type_code")
         if not code:
             continue
-        yk = row.get("ykiho") or ykiho
+        yk = row.get("ykiho") or target_ykiho
         pname = row.get("pharmacy_name") or pharmacy.get("name", "")
         sname = row.get("staff_type_name")
         scount = int(row.get("staff_count") or 0)
@@ -693,6 +704,12 @@ def d1_upsert_staff_lookup_result(
         if r.get("staff_type_code") == "072" or r.get("staff_type_name") == "한약사"
     )
 
+    if ykiho_changed:
+        statements.append(
+            f"UPDATE pharmacy_staff_history SET ykiho={_sql_lit(target_ykiho)} "
+            f"WHERE pharmacy_id={_sql_lit(pharmacy['id'])} OR ykiho={_sql_lit(old_ykiho)};"
+        )
+
     prev_rows = client.query(
         "SELECT id, name, pharmacist_count, herbal_pharmacist_count, hira_staff_fetched_at "
         "FROM pharmacies WHERE id = ?",
@@ -709,7 +726,7 @@ def d1_upsert_staff_lookup_result(
                 "INSERT OR IGNORE INTO pharmacy_staff_history "
                 "(pharmacy_id, ykiho, pharmacy_name, prev_pharmacist_count, new_pharmacist_count, "
                 "prev_herbal_pharmacist_count, new_herbal_pharmacist_count, source, observed_at) "
-                f"VALUES ({_sql_lit(pharmacy['id'])}, {_sql_lit(ykiho)}, {_sql_lit(pname)}, "
+                f"VALUES ({_sql_lit(pharmacy['id'])}, {_sql_lit(target_ykiho)}, {_sql_lit(pname)}, "
                 f"{old_p}, {pharmacist_count}, {old_h}, {herbal_count}, 'hira_staff_lookup', {_sql_lit(fetched_at)});"
             )
             diffs = {}
@@ -723,8 +740,10 @@ def d1_upsert_staff_lookup_result(
                 f"{_sql_lit(json.dumps(diffs, ensure_ascii=False))}, {_sql_lit(fetched_at)});"
             )
 
+    ykiho_sql = f"ykiho={_sql_lit(target_ykiho)}, " if ykiho_changed else ""
     statements.append(
         "UPDATE pharmacies SET "
+        f"{ykiho_sql}"
         f"pharmacist_count={pharmacist_count}, herbal_pharmacist_count={herbal_count}, "
         f"is_herbal_pharmacy={1 if herbal_count > 0 else 0}, "
         f"is_cross_employed={1 if (pharmacist_count > 0 and herbal_count > 0) else 0}, "

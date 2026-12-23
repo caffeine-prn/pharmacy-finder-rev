@@ -16,12 +16,14 @@ from load.supabase_loader import (
     update_freshness,
     upsert_staff_lookup_result,
 )
+from sources.hira_pharmacy import fetch_hira_pharmacies_by_name
 from sources.hira_staff import (
     DEFAULT_STAFF_MAX_RETRIES,
     DEFAULT_STAFF_TIMEOUT_SECONDS,
     HiraStaffAPIError,
     fetch_staff_lookup,
 )
+from transform.matcher import match_localdata_to_hira
 from utils.logger import setup_logger
 from utils.redaction import redact_secrets
 
@@ -101,6 +103,63 @@ def _bool_env(name: str, default: bool = False) -> bool:
     return raw in ("1", "true", "yes", "y")
 
 
+def _try_recover_rotated_ykiho(
+    api_key: str,
+    client,
+    pharmacy: dict,
+    *,
+    max_retries: int,
+    timeout: float,
+) -> tuple[str | None, list[dict] | None, int | None]:
+    """When a previously staffed pharmacy suddenly returns 0 staff from HIRA,
+    check HIRA basis list once to detect if its encrypted ykiho rotated.
+    """
+    name = (pharmacy.get("name") or "").strip()
+    old_ykiho = (pharmacy.get("ykiho") or "").strip()
+    if not name or not old_ykiho:
+        return None, None, None
+    try:
+        candidates = fetch_hira_pharmacies_by_name(
+            api_key,
+            name,
+            max_retries=min(2, max_retries),
+            timeout=min(30.0, timeout),
+        )
+        if not candidates:
+            return None, None, None
+        matched, _ = match_localdata_to_hira([pharmacy], candidates)
+        if not matched:
+            return None, None, None
+        new_ykiho = (matched[0].get("ykiho") or "").strip()
+        if not new_ykiho or new_ykiho == old_ykiho:
+            return None, None, None
+        # Ensure new_ykiho is not already owned by a different pharmacy row
+        if hasattr(client, "query"):
+            conflict = client.query(
+                "SELECT id FROM pharmacies WHERE ykiho = ? AND id != ? LIMIT 1",
+                [new_ykiho, pharmacy["id"]],
+            )
+            if conflict:
+                return None, None, None
+        new_rows, new_total = fetch_staff_lookup(
+            api_key,
+            new_ykiho,
+            max_retries=min(2, max_retries),
+            timeout=timeout,
+        )
+        log.info(
+            f"Recovered rotated ykiho for {name} ({pharmacy['id']}): "
+            f"new total_count={new_total}, rows={len(new_rows)}"
+        )
+        return new_ykiho, new_rows, new_total
+    except Exception as exc:
+        log.warning(
+            f"ykiho rotation check skipped for {name} ({pharmacy.get('id', '')}): "
+            f"{redact_secrets(str(exc))}"
+        )
+        return None, None, None
+
+
 def main() -> int:
     started_at = datetime.now(timezone.utc).isoformat()
     started_perf = time.perf_counter()
@@ -175,11 +234,31 @@ def main() -> int:
                 max_retries=max_retries,
                 timeout=timeout,
             )
+            recovered_ykiho = None
+            prev_staff_total = int(pharmacy.get("pharmacist_count") or 0) + int(
+                pharmacy.get("herbal_pharmacist_count") or 0
+            )
+            if total_count == 0 and not rows and prev_staff_total > 0:
+                rec_yk, rec_rows, rec_total = _try_recover_rotated_ykiho(
+                    api_key,
+                    client,
+                    pharmacy,
+                    max_retries=max_retries,
+                    timeout=timeout,
+                )
+                if rec_yk and rec_rows is not None and rec_total is not None:
+                    recovered_ykiho = rec_yk
+                    rows, total_count = rec_rows, rec_total
             fetched_at = datetime.now(timezone.utc).isoformat()
             for attempt in range(3):
                 try:
                     raw_rows += upsert_staff_lookup_result(
-                        client, pharmacy, rows, total_count, fetched_at=fetched_at,
+                        client,
+                        pharmacy,
+                        rows,
+                        total_count,
+                        fetched_at=fetched_at,
+                        new_ykiho=recovered_ykiho,
                     )
                     break
                 except httpx.TransportError:

@@ -411,22 +411,32 @@ export async function GET(
 
   try {
     const cached = await fetchCachedRows(pharmacy.id, pharmacy.ykiho);
-    const fetchedAt =
+    const hasNewerOverride = Boolean(
       cached.fetchedAt &&
-      (!pharmacy.hira_staff_fetched_at || cached.fetchedAt > pharmacy.hira_staff_fetched_at)
-        ? cached.fetchedAt
-        : pharmacy.hira_staff_fetched_at || cached.fetchedAt;
+        (!pharmacy.hira_staff_fetched_at || cached.fetchedAt > pharmacy.hira_staff_fetched_at)
+    );
+    const fetchedAt = hasNewerOverride
+      ? cached.fetchedAt
+      : pharmacy.hira_staff_fetched_at || cached.fetchedAt;
+    // Guard against stale raw rows when pharmacy summary was refreshed to 0 more recently
+    const rawIsStaleZero =
+      !hasNewerOverride &&
+      Boolean(pharmacy.hira_staff_fetched_at) &&
+      pharmacy.hira_staff_total_count === 0 &&
+      pharmacy.pharmacist_count === 0 &&
+      pharmacy.herbal_pharmacist_count === 0;
+    const effectiveRows = rawIsStaleZero ? [] : cached.rows;
     return NextResponse.json(
       lookupPayload({
         pharmacyId: pharmacy.id,
         ykiho: pharmacy.ykiho,
         fetchedAt,
-        totalCount:
-          cached.fetchedAt &&
-          (!pharmacy.hira_staff_fetched_at || cached.fetchedAt >= pharmacy.hira_staff_fetched_at)
+        totalCount: rawIsStaleZero
+          ? 0
+          : hasNewerOverride
             ? cached.totalCount
-            : pharmacy.hira_staff_total_count || cached.rows.length,
-        rows: cached.rows,
+            : pharmacy.hira_staff_total_count ?? effectiveRows.length,
+        rows: effectiveRows,
         history: cached.history,
         refreshed: false,
       })

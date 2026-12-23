@@ -733,9 +733,12 @@ def upsert_staff_lookup_result(
     rows: list[dict],
     total_count: int,
     fetched_at: str | None = None,
+    new_ykiho: str | None = None,
 ) -> int:
     if isinstance(client, D1Client):
-        return d1_upsert_staff_lookup_result(client, pharmacy, rows, total_count, fetched_at=fetched_at)
+        return d1_upsert_staff_lookup_result(
+            client, pharmacy, rows, total_count, fetched_at=fetched_at, new_ykiho=new_ykiho
+        )
     fetched_at = fetched_at or datetime.now(timezone.utc).isoformat()
     ykiho = pharmacy["ykiho"]
 

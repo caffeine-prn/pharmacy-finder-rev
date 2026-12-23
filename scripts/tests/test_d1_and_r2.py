@@ -435,6 +435,31 @@ def test_staff_history_records_only_real_transitions_and_backfills_archive(monke
     assert stats["staff_history_events"] == 1
     parsed = json.loads(gzip.decompress(stored[("pharmacy-finder-public", "staff-history.json.gz")]).decode("utf-8"))
     assert parsed["by_ykiho"]["YK1"][0][:5] == ["2026-12-21T00:00:00+00:00", 1, 2, 0, 1]
+    # 3. Updating staff to 0 (or removing a staff type) MUST clear stale raw/staff rows
+    supabase_loader.upsert_staff_lookup_result(
+        client,
+        {"id": "P1", "ykiho": "YK1", "name": "이력약국"},
+        [],
+        total_count=0,
+        fetched_at="2026-12-22T00:00:00+00:00",
+    )
+    assert client.query("SELECT * FROM hira_staff_lookup_raw WHERE ykiho = 'YK1'") == []
+    assert client.query("SELECT * FROM pharmacy_staff WHERE ykiho = 'YK1'") == []
+
+    # 4. Rotated ykiho replaces pharmacies.ykiho, clears old raw rows, and migrates history ykiho
+    supabase_loader.upsert_staff_lookup_result(
+        client,
+        {"id": "P1", "ykiho": "YK1", "name": "이력약국"},
+        [{"ykiho": "YK1_NEW", "staff_type_code": "072", "staff_type_name": "한약사", "staff_count": 1}],
+        total_count=1,
+        fetched_at="2026-12-23T00:00:00+00:00",
+        new_ykiho="YK1_NEW",
+    )
+    p_after = client.query("SELECT ykiho, pharmacist_count, herbal_pharmacist_count FROM pharmacies WHERE id = 'P1'")[0]
+    assert (p_after["ykiho"], p_after["pharmacist_count"], p_after["herbal_pharmacist_count"]) == ("YK1_NEW", 0, 1)
+    assert client.query("SELECT * FROM pharmacy_staff_history WHERE ykiho = 'YK1'") == []
+    assert len(client.query("SELECT * FROM pharmacy_staff_history WHERE ykiho = 'YK1_NEW'")) == 3
+
     client.close()
 
     # 3. Archive trigger reconstruction preserves untouched staff type when only one code updates
