@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback, useEffect, useMemo } from "react";
-import { MagnifyingGlass, X } from "@phosphor-icons/react";
+import { MagnifyingGlass, Pulse, X } from "@phosphor-icons/react";
 import Link from "next/link";
 import { usePharmacyStore } from "@/lib/store";
 import { trackAnalyticsEvent } from "@/lib/analytics";
@@ -105,6 +105,13 @@ export function SearchPanel() {
           className="rounded-full border border-emerald-200 bg-emerald-700 px-2.5 py-1 text-white shadow-sm backdrop-blur-sm hover:bg-emerald-800"
         >
           내 주변 한약사
+        </Link>
+        <Link
+          href="/log?tab=staff"
+          className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50/95 px-2.5 py-1 font-semibold text-rose-700 shadow-sm backdrop-blur-sm hover:bg-rose-100"
+        >
+          <Pulse size={13} weight="bold" />
+          인력 변동
         </Link>
         <Link
           href="/about"

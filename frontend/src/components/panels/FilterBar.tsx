@@ -1,10 +1,12 @@
 "use client";
 
+import Link from "next/link";
 import { usePharmacyStore } from "@/lib/store";
 import {
   CalendarBlank,
   Leaf,
   PawPrint,
+  Pulse,
   UsersFour,
   Question,
 } from "@phosphor-icons/react";
@@ -104,6 +106,13 @@ export function FilterBar() {
         label="요양X"
         activeColor="bg-zinc-100 text-zinc-700 border-zinc-300"
       />
+      <Link
+        href="/log?tab=staff"
+        className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-rose-200 bg-rose-50/95 px-3 py-1.5 text-xs font-semibold text-rose-700 shadow-sm transition-colors hover:bg-rose-100 max-sm:min-h-9 md:hidden"
+      >
+        <Pulse size={14} weight="bold" />
+        인력 변동
+      </Link>
       {filters.nearby && (
         <FilterPill
           active

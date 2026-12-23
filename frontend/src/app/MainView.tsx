@@ -52,6 +52,12 @@ export function MainView() {
           <div className="table-filter-toolbar flex flex-wrap items-center gap-3 border-b border-zinc-200 bg-white px-4 py-2.5 sm:pr-40 max-sm:flex-col max-sm:items-stretch max-sm:gap-2 max-sm:px-3 max-sm:py-2">
             <TableSearchFilters />
             <div className="table-filter-links ml-auto flex items-center gap-2 text-xs font-medium max-sm:ml-0 max-sm:w-[calc(100vw-1.5rem)] max-sm:justify-end max-sm:pr-1">
+              <Link
+                href="/log?tab=staff"
+                className="rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 font-semibold text-rose-700 hover:bg-rose-100"
+              >
+                인력 변동
+              </Link>
               <Link href="/about" className="text-zinc-500 hover:text-zinc-900">
                 서비스 안내
               </Link>

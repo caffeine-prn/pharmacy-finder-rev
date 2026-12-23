@@ -66,6 +66,9 @@ export function DataFreshnessFooter() {
             <div className="mb-2 flex items-center justify-between gap-2">
               <p className="text-xs font-semibold text-zinc-700">데이터 기준</p>
               <div className="flex items-center gap-2 text-[11px] font-medium">
+                <Link href="/log?tab=staff" className="font-semibold text-rose-700 hover:text-rose-900">
+                  인력변동
+                </Link>
                 <Link href="/about" className="text-zinc-500 hover:text-zinc-800">
                   안내
                 </Link>
